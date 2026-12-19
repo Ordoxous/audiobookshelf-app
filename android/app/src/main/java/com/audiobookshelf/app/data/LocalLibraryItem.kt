@@ -136,19 +136,44 @@ class LocalLibraryItem(
     localFiles.removeIf { it.id == localFileId }
   }
 
+  /**
+   * Decodes the cover for Android Auto browse lists, scaled down so a list of downloads doesn't
+   * exceed the binder transaction limit. Returns null if the cover can't be read.
+   */
   @JsonIgnore
-  override fun getMediaDescription(progress:MediaProgressWrapper?, ctx:Context): MediaDescriptionCompat {
-    val coverUri = getCoverUri(ctx)
-
-    var bitmap:Bitmap? = null
-    if (coverContentUrl != null) {
-      bitmap = if (Build.VERSION.SDK_INT < 28) {
-        MediaStore.Images.Media.getBitmap(ctx.contentResolver, coverUri)
+  private fun getBrowseCoverBitmap(ctx: Context, coverUri: Uri): Bitmap? {
+    if (coverContentUrl == null) return null
+    return try {
+      if (Build.VERSION.SDK_INT < 28) {
+        @Suppress("DEPRECATION")
+        val full = MediaStore.Images.Media.getBitmap(ctx.contentResolver, coverUri) ?: return null
+        val scale = BROWSE_COVER_MAX_PX.toFloat() / maxOf(full.width, full.height)
+        if (scale >= 1f) full
+        else Bitmap.createScaledBitmap(full, (full.width * scale).toInt().coerceAtLeast(1), (full.height * scale).toInt().coerceAtLeast(1), true)
       } else {
         val source: ImageDecoder.Source = ImageDecoder.createSource(ctx.contentResolver, coverUri)
-        ImageDecoder.decodeBitmap(source)
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+          val scale = BROWSE_COVER_MAX_PX.toFloat() / maxOf(info.size.width, info.size.height)
+          if (scale < 1f) {
+            decoder.setTargetSize((info.size.width * scale).toInt().coerceAtLeast(1), (info.size.height * scale).toInt().coerceAtLeast(1))
+          }
+        }
       }
+    } catch (e: Exception) {
+      Log.e("LocalLibraryItem", "getBrowseCoverBitmap: Failed to decode cover for $id: $e")
+      null
     }
+  }
+
+  @JsonIgnore
+  override fun getMediaDescription(progress:MediaProgressWrapper?, ctx:Context): MediaDescriptionCompat {
+    return getMediaDescription(progress, ctx, null)
+  }
+
+  @JsonIgnore
+  fun getMediaDescription(progress:MediaProgressWrapper?, ctx:Context, groupTitle:String?): MediaDescriptionCompat {
+    val coverUri = getCoverUri(ctx)
+    val bitmap = getBrowseCoverBitmap(ctx, coverUri)
 
     val extras = Bundle()
     extras.putLong(
@@ -180,6 +205,9 @@ class LocalLibraryItem(
     if (media.metadata.explicit) {
       extras.putLong(MediaConstants.METADATA_KEY_IS_EXPLICIT, MediaConstants.METADATA_VALUE_ATTRIBUTE_PRESENT)
     }
+    if (groupTitle != null) {
+      extras.putString(MediaConstants.DESCRIPTION_EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE, groupTitle)
+    }
 
     val mediaDescriptionBuilder = MediaDescriptionCompat.Builder()
       .setMediaId(id)
@@ -193,5 +221,9 @@ class LocalLibraryItem(
     }
 
     return mediaDescriptionBuilder.build()
+  }
+
+  companion object {
+    private const val BROWSE_COVER_MAX_PX = 320
   }
 }

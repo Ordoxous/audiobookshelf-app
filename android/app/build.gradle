@@ -82,6 +82,7 @@ configurations.configureEach {
 
 dependencies {
   implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+  testImplementation "junit:junit:$junit_version"
   implementation fileTree(include: ['*.jar'], dir: 'libs')
   implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
   implementation project(':capacitor-android')

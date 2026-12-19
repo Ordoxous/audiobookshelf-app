@@ -11,4 +11,8 @@
     <string name="action_skip_forward">Skip Forward</string>
     <string name="action_skip_backward">Skip Backward</string>
     <string name="action_change_speed">Change Playback Speed</string>
+    <string name="auto_chapter_number">Chapter %1$d</string>
+    <string name="auto_track_number">Track %1$d</string>
+    <string name="auto_group_downloads">Downloads</string>
+    <string name="auto_search_no_match">No downloaded book matches \"%1$s\"</string>
 </resources>

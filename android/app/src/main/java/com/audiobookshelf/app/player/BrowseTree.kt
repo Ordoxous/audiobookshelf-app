@@ -11,7 +11,8 @@ class BrowseTree(
   val context: Context,
   itemsInProgress: List<ItemInProgress>,
   libraries: List<Library>,
-  recentsLoaded: Boolean
+  recentsLoaded: Boolean,
+  hasLocalItemsInProgress: Boolean = false
 ) {
   private val mediaIdToChildren = mutableMapOf<String, MutableList<MediaMetadataCompat>>()
 
@@ -42,7 +43,8 @@ class BrowseTree(
       putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, getUriToDrawable(context, R.drawable.icon_library_folder).toString())
     }.build()
 
-    if (itemsInProgress.isNotEmpty()) {
+    // Downloaded items in progress count too, so Continue is available offline
+    if (itemsInProgress.isNotEmpty() || hasLocalItemsInProgress) {
       rootList += continueListeningMetadata
     }
 

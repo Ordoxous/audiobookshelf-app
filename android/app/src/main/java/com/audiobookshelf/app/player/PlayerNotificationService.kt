@@ -34,6 +34,7 @@ import com.audiobookshelf.app.data.DeviceInfo
 import com.audiobookshelf.app.device.DeviceManager
 import com.audiobookshelf.app.managers.DbManager
 import com.audiobookshelf.app.managers.SleepTimerManager
+import com.audiobookshelf.app.media.LocalAutoMedia
 import com.audiobookshelf.app.media.MediaManager
 import com.audiobookshelf.app.media.MediaProgressSyncer
 import com.audiobookshelf.app.media.getUriToAbsIconDrawable
@@ -59,6 +60,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 const val SLEEP_TIMER_WAKE_UP_EXPIRATION = 120000L // 2m
@@ -201,12 +203,14 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     isClosed = true
     DeviceManager.widgetUpdater?.onPlayerChanged(this)
 
+    chapterWatchHandler.removeCallbacksAndMessages(null)
     playerNotificationManager.setPlayer(null)
     mPlayer.release()
     castPlayer?.release()
     mediaSession.release()
     mediaProgressSyncer.reset()
     metadataScope.cancel()
+    browseScope.cancel()
 
     super.onDestroy()
   }
@@ -308,72 +312,19 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     // player's own state on media item transitions/timeline changes, dropping the cover art
     // bitmap that PlaybackSession.resolveCoverBitmapAsync resolves separately.
     mediaSessionConnector.setMediaMetadataProvider { _ ->
-      currentPlaybackSession?.getMediaMetadataCompat(ctx) ?: MediaMetadataCompat.Builder().build()
+      val meta = currentPlaybackSession?.getMediaMetadataCompat(ctx)
+        ?: return@setMediaMetadataProvider MediaMetadataCompat.Builder().build()
+      val ch = getCurrentBookChapter() ?: return@setMediaMetadataProvider meta
+      // Report the chapter (not the whole book) to Android Auto and show its title
+      val author = currentPlaybackSession?.displayAuthor ?: ""
+      val chapterLine = if (ch.title.isNullOrBlank()) author else "${ch.title} \u2022 $author"
+      MediaMetadataCompat.Builder(meta)
+        .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, ch.endMs - ch.startMs)
+        .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, chapterLine)
+        .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, chapterLine)
+        .build()
     }
-    val queueNavigator: TimelineQueueNavigator =
-            object : TimelineQueueNavigator(mediaSession) {
-              override fun getSupportedQueueNavigatorActions(player: Player): Long {
-                return PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                        PlaybackStateCompat.ACTION_PLAY or
-                        PlaybackStateCompat.ACTION_PAUSE
-              }
-
-              override fun getMediaDescription(
-                      player: Player,
-                      windowIndex: Int
-              ): MediaDescriptionCompat {
-                if (currentPlaybackSession == null) {
-                  Log.e(tag, "Playback session is not set - returning blank MediaDescriptionCompat")
-                  return MediaDescriptionCompat.Builder().build()
-                }
-
-                val coverUri = currentPlaybackSession!!.getCoverUri(ctx)
-
-
-                var bitmap: Bitmap? = null
-                // Local covers get bitmap
-                // Note: In Android Auto for local cover images, setting the icon uri to a local path does not work (cover is blank)
-                // so we create and set the bitmap here instead of AbMediaDescriptionAdapter
-                if (currentPlaybackSession!!.localLibraryItem?.coverContentUrl != null) {
-                  bitmap =
-                    if (Build.VERSION.SDK_INT < 28) {
-                      MediaStore.Images.Media.getBitmap(ctx.contentResolver, coverUri)
-                    } else {
-                      val source: ImageDecoder.Source =
-                        ImageDecoder.createSource(ctx.contentResolver, coverUri)
-                      ImageDecoder.decodeBitmap(source)
-                    }
-                }
-
-                // Fix for local images crashing on Android 11 for specific devices
-                // https://stackoverflow.com/questions/64186578/android-11-mediastyle-notification-crash/64232958#64232958
-                try {
-                  ctx.grantUriPermission(
-                          "com.android.systemui",
-                          coverUri,
-                          Intent.FLAG_GRANT_READ_URI_PERMISSION
-                  )
-                } catch (error: Exception) {
-                  Log.e(tag, "Grant uri permission error $error")
-                }
-
-                val extra = Bundle()
-                extra.putString(
-                        MediaMetadataCompat.METADATA_KEY_ARTIST,
-                        currentPlaybackSession!!.displayAuthor
-                )
-
-                val mediaDescriptionBuilder =
-                        MediaDescriptionCompat.Builder()
-                                .setExtras(extra)
-                                .setTitle(currentPlaybackSession!!.displayTitle)
-
-                bitmap?.let { mediaDescriptionBuilder.setIconBitmap(it) }
-                  ?: mediaDescriptionBuilder.setIconUri(coverUri)
-
-                return mediaDescriptionBuilder.build()
-              }
-            }
+    val queueNavigator = ChapterQueueNavigator()
 
     setMediaSessionConnectorPlaybackActions()
     mediaSessionConnector.setQueueNavigator(queueNavigator)
@@ -414,7 +365,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     // attach player to playerNotificationManager
     playerNotificationManager.setPlayer(mPlayer)
 
-    mediaSessionConnector.setPlayer(mPlayer)
+    mediaSessionConnector.setPlayer(chapterAware(mPlayer))
   }
 
   /*
@@ -463,7 +414,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     if (playbackSession.mediaPlayer == PLAYER_CAST) {
       // If cast-player is the first player to be used
-      mediaSessionConnector.setPlayer(castPlayer)
+      mediaSessionConnector.setPlayer(chapterAware(castPlayer))
       playerNotificationManager.setPlayer(castPlayer)
     }
 
@@ -478,6 +429,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
               mediaSessionConnector.invalidateMediaSessionMetadata()
             }
     mediaSessionConnector.invalidateMediaSessionMetadata()
+    mediaSessionConnector.setCustomErrorMessage(null) // Clear a previous "no search match" error
+    publishQueue()
 
     AbsLogger.info("PlayerNotificationService", "preparePlayer: Started playback session for item ${currentPlaybackSession?.mediaItemId}. MediaPlayer ${currentPlaybackSession?.mediaPlayer}")
     // Notify client
@@ -730,13 +683,13 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     currentPlayer =
             if (useCastPlayer) {
               Log.d(tag, "switchToPlayer: Using Cast Player " + castPlayer?.deviceInfo)
-              mediaSessionConnector.setPlayer(castPlayer)
+              mediaSessionConnector.setPlayer(chapterAware(castPlayer))
               playerNotificationManager.setPlayer(castPlayer)
               setMediaSessionToCastVolume()
               castPlayer as CastPlayer
             } else {
               Log.d(tag, "switchToPlayer: Using ExoPlayer")
-              mediaSessionConnector.setPlayer(mPlayer)
+              mediaSessionConnector.setPlayer(chapterAware(mPlayer))
               playerNotificationManager.setPlayer(mPlayer)
               setMediaSessionToLocalVolume()
               mPlayer
@@ -993,11 +946,311 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   fun skipToPrevious() {
-    currentPlayer.seekToPrevious()
+    val session = currentPlaybackSession
+    val now = getCurrentTime()
+    val ch = session?.getChapterForTime(now)
+    if (session == null || ch == null) {
+      currentPlayer.seekToPrevious()
+      return
+    }
+    // More than 3s into the chapter: restart it. Otherwise go to the previous chapter.
+    if (now - ch.startMs > 3000L) {
+      seekPlayer(ch.startMs)
+    } else {
+      val prev = session.chapters.filter { it.startMs < ch.startMs }.maxByOrNull { it.startMs }
+      seekPlayer(prev?.startMs ?: ch.startMs)
+    }
   }
 
   fun skipToNext() {
-    currentPlayer.seekToNext()
+    val next = currentPlaybackSession?.getNextChapterForTime(getCurrentTime())
+    if (next != null) {
+      seekPlayer(next.startMs)
+    } else if (currentPlaybackSession?.chapters.isNullOrEmpty()) {
+      currentPlayer.seekToNext()
+    }
+  }
+
+  private fun chapterAware(player: Player?): Player? {
+    return player?.let { ChapterAwarePlayer(it, this) }
+  }
+
+  // Android Auto extrapolates the progress bar from the last playback state, so when the
+  // chapter changes (or the user seeks into another chapter) the session state and metadata
+  // (duration, chapter title) must be refreshed.
+  private var lastChapterId: Int? = null
+  private val chapterWatchHandler = Handler(Looper.getMainLooper())
+  private val chapterWatchRunnable = object : Runnable {
+    override fun run() {
+      refreshChapterState()
+      if (!isClosed && currentPlayer.isPlaying) chapterWatchHandler.postDelayed(this, 1000)
+    }
+  }
+
+  fun refreshChapterState(force: Boolean = false) {
+    val id = getCurrentBookChapter()?.id
+    if (force || id != lastChapterId) {
+      lastChapterId = id
+      mediaSessionConnector.invalidateMediaSessionMetadata()
+      mediaSessionConnector.invalidateMediaSessionPlaybackState()
+    }
+  }
+
+  fun startChapterWatch() {
+    chapterWatchHandler.removeCallbacks(chapterWatchRunnable)
+    chapterWatchHandler.post(chapterWatchRunnable)
+  }
+
+  //
+  // QUEUE (Android Auto "Up next" list shows chapters, or audio tracks when there are none)
+  //
+  private fun formatQueueDuration(seconds: Double): String {
+    val total = seconds.toLong().coerceAtLeast(0L)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
+    else String.format(Locale.US, "%d:%02d", m, s)
+  }
+
+  fun publishQueue() {
+    val session = currentPlaybackSession
+    if (session == null) {
+      mediaSession.setQueue(null)
+      return
+    }
+
+    val queueItems: List<MediaSessionCompat.QueueItem> =
+      if (session.chapters.isNotEmpty()) {
+        session.chapters.mapIndexed { index, chapter ->
+          val description = MediaDescriptionCompat.Builder()
+            .setMediaId("${session.mediaItemId}__chapter__$index")
+            .setTitle(chapter.title?.takeIf { it.isNotBlank() } ?: getString(R.string.auto_chapter_number, index + 1))
+            .setSubtitle(formatQueueDuration(chapter.end - chapter.start))
+            .build()
+          MediaSessionCompat.QueueItem(description, index.toLong())
+        }
+      } else if (session.audioTracks.size > 1) {
+        session.audioTracks.mapIndexed { index, track ->
+          val description = MediaDescriptionCompat.Builder()
+            .setMediaId("${session.mediaItemId}__track__$index")
+            .setTitle(track.title.takeIf { it.isNotBlank() } ?: getString(R.string.auto_track_number, index + 1))
+            .setSubtitle(formatQueueDuration(track.duration))
+            .build()
+          MediaSessionCompat.QueueItem(description, index.toLong())
+        }
+      } else {
+        emptyList()
+      }
+
+    // Fix for local images crashing on Android 11 for specific devices
+    // https://stackoverflow.com/questions/64186578/android-11-mediastyle-notification-crash/64232958#64232958
+    try {
+      ctx.grantUriPermission("com.android.systemui", session.getCoverUri(ctx), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    } catch (error: Exception) {
+      Log.e(tag, "Grant uri permission error $error")
+    }
+
+    mediaSession.setQueueTitle(session.displayTitle)
+    mediaSession.setQueue(queueItems.ifEmpty { null })
+  }
+
+  fun getActiveQueueItemId(): Long {
+    val session = currentPlaybackSession ?: return MediaSessionCompat.QueueItem.UNKNOWN_ID.toLong()
+    return if (session.chapters.isNotEmpty()) {
+      val now = getCurrentTime()
+      val index = session.chapters.indexOfFirst { now >= it.startMs && now < it.endMs }
+      if (index >= 0) index.toLong() else MediaSessionCompat.QueueItem.UNKNOWN_ID.toLong()
+    } else if (session.audioTracks.size > 1) {
+      currentPlayer.currentMediaItemIndex.toLong()
+    } else {
+      MediaSessionCompat.QueueItem.UNKNOWN_ID.toLong()
+    }
+  }
+
+  fun skipToQueueItem(id: Long) {
+    val session = currentPlaybackSession ?: return
+    val index = id.toInt()
+    if (session.chapters.isNotEmpty()) {
+      val chapter = session.chapters.getOrNull(index) ?: return
+      seekPlayer(chapter.startMs)
+    } else {
+      if (index < 0 || index >= session.audioTracks.size) return
+      seekPlayer(session.getTrackStartOffsetMs(index))
+    }
+    refreshChapterState(true)
+    if (!currentPlayer.isPlaying) play()
+  }
+
+  inner class ChapterQueueNavigator : MediaSessionConnector.QueueNavigator {
+    override fun getSupportedQueueNavigatorActions(player: Player): Long {
+      var actions = PlaybackStateCompat.ACTION_PLAY_PAUSE or
+              PlaybackStateCompat.ACTION_PLAY or
+              PlaybackStateCompat.ACTION_PAUSE
+      val session = currentPlaybackSession
+      // Previous/next chapter buttons (Android Auto, Bluetooth, lock screen)
+      if (session?.chapters?.isNotEmpty() == true) {
+        actions = actions or
+                PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                PlaybackStateCompat.ACTION_SKIP_TO_NEXT
+      }
+      if (session != null && (session.chapters.isNotEmpty() || session.audioTracks.size > 1)) {
+        actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM
+      }
+      return actions
+    }
+
+    override fun onTimelineChanged(player: Player) {
+      publishQueue()
+    }
+
+    override fun onCurrentMediaItemIndexChanged(player: Player) {}
+
+    override fun getActiveQueueItemId(player: Player?): Long = this@PlayerNotificationService.getActiveQueueItemId()
+
+    override fun onSkipToPrevious(player: Player) {
+      skipToPrevious()
+    }
+
+    override fun onSkipToQueueItem(player: Player, id: Long) {
+      skipToQueueItem(id)
+    }
+
+    override fun onSkipToNext(player: Player) {
+      skipToNext()
+    }
+
+    override fun onCommand(player: Player, command: String, extras: Bundle?, cb: ResultReceiver?): Boolean = false
+  }
+
+  //
+  // RESUME AND VOICE SEARCH (Android Auto, Google Assistant, Bluetooth)
+  //
+  private var isResumingLastSession = false
+  private var resumePlayWhenReady = false
+
+  private fun startLocalTarget(target: LocalAutoMedia.Target, playWhenReady: Boolean) {
+    val session = target.item.getPlaybackSession(target.episode, getDeviceInfo())
+    preparePlayer(session, playWhenReady, mediaManager.getSavedPlaybackRate())
+  }
+
+  /**
+   * Called when a controller asks to prepare/play without naming an item (connecting to Android Auto,
+   * "Hey Google, play Audiobookshelf", the play button with nothing loaded).
+   *
+   * Picks, in order: the downloaded copy of the last played item, the last streamed item (when
+   * connected to that server), the most recently played unfinished download, then the first
+   * server item in progress. Never a random download.
+   */
+  fun prepareLastSession(playWhenReady: Boolean) {
+    if (currentPlaybackSession != null) {
+      if (playWhenReady) play()
+      return
+    }
+    if (isResumingLastSession) {
+      // e.g. play arrives while the prepare from connecting is still loading
+      resumePlayWhenReady = resumePlayWhenReady || playWhenReady
+      return
+    }
+
+    val lastSessionTarget = LocalAutoMedia.getLastSessionTarget()
+    if (lastSessionTarget != null) {
+      AbsLogger.info(tag, "prepareLastSession: Resuming downloaded item ${lastSessionTarget.item.title} (playWhenReady=$playWhenReady)")
+      startLocalTarget(lastSessionTarget, playWhenReady)
+      return
+    }
+
+    isResumingLastSession = true
+    resumePlayWhenReady = playWhenReady
+    val finish = { session: PlaybackSession? ->
+      Handler(Looper.getMainLooper()).post {
+        isResumingLastSession = false
+        if (currentPlaybackSession != null) {
+          Log.d(tag, "prepareLastSession: Another item started while resuming")
+          if (resumePlayWhenReady) play()
+        } else if (session != null) {
+          preparePlayer(session, resumePlayWhenReady, mediaManager.getSavedPlaybackRate())
+        } else {
+          val fallback = LocalAutoMedia.getItemsInProgress().firstOrNull()?.target
+          if (fallback != null) {
+            AbsLogger.info(tag, "prepareLastSession: Resuming most recent download in progress ${fallback.item.title}")
+            startLocalTarget(fallback, resumePlayWhenReady)
+          } else {
+            Log.w(tag, "prepareLastSession: Nothing to resume")
+          }
+        }
+      }
+    }
+
+    val last = DeviceManager.deviceData.lastPlaybackSession
+    val canResumeStream = last != null && !last.isLocal && !last.libraryItemId.isNullOrEmpty() &&
+            last.serverConnectionConfigId != null &&
+            last.serverConnectionConfigId == DeviceManager.serverConnectionConfigId &&
+            DeviceManager.checkConnectivity(ctx)
+    if (canResumeStream) {
+      AbsLogger.info(tag, "prepareLastSession: Resuming streamed item ${last!!.displayTitle}")
+      apiHandler.playLibraryItem(last.libraryItemId!!, last.episodeId ?: "", getPlayItemRequestPayload(false)) { session ->
+        finish(session)
+      }
+      return
+    }
+
+    // No local candidate yet: fall back to downloads in progress, then the server's first item in progress
+    if (LocalAutoMedia.getItemsInProgress().isNotEmpty()) {
+      finish(null)
+      return
+    }
+    val serverItem = mediaManager.getFirstItem() as? LibraryItem
+    if (serverItem == null) {
+      finish(null)
+      return
+    }
+    mediaManager.play(serverItem, null, getPlayItemRequestPayload(false)) { finish(it) }
+  }
+
+  /**
+   * Voice search ("Hey Google, play <title> on Audiobookshelf"). Downloaded items are searched first
+   * with fuzzy matching (title, author, series, "<title> by <author>"); then server items already loaded.
+   */
+  fun playFromSearch(query: String?, extras: Bundle?, playWhenReady: Boolean) {
+    val hasQuery = !query.isNullOrBlank() ||
+            !extras?.getString(MediaStore.EXTRA_MEDIA_TITLE).isNullOrBlank() ||
+            !extras?.getString(MediaStore.EXTRA_MEDIA_ARTIST).isNullOrBlank()
+    if (!hasQuery) {
+      // "Play Audiobookshelf" with no title means resume
+      prepareLastSession(playWhenReady)
+      return
+    }
+
+    val localMatch = LocalAutoMedia.findBestMatch(query, extras)
+    if (localMatch != null) {
+      AbsLogger.info(tag, "playFromSearch: \"$query\" matched download ${localMatch.item.title}")
+      startLocalTarget(localMatch, playWhenReady)
+      return
+    }
+
+    val serverItem = mediaManager.getFromSearch(query)
+    if (serverItem != null) {
+      mediaManager.play(serverItem, null, getPlayItemRequestPayload(false)) {
+        if (it == null) {
+          Log.e(tag, "playFromSearch: Failed to play library item")
+        } else {
+          Handler(Looper.getMainLooper()).post {
+            preparePlayer(it, playWhenReady, mediaManager.getSavedPlaybackRate())
+          }
+        }
+      }
+      return
+    }
+
+    Log.w(tag, "playFromSearch: No match for \"$query\"")
+    // Only surface the error when nothing is loaded: an error state would replace the controls of
+    // whatever is currently playing
+    if (currentPlaybackSession != null) return
+    mediaSessionConnector.setCustomErrorMessage(
+            getString(R.string.auto_search_no_match, query ?: ""),
+            PlaybackStateCompat.ERROR_CODE_UNKNOWN_ERROR
+    )
   }
 
   fun jumpForward() {
@@ -1061,6 +1314,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     }
 
     currentPlaybackSession = null
+    mediaSession.setQueue(null)
     mediaProgressSyncer.reset()
     clientEventEmitter?.onPlaybackClosed()
 
@@ -1211,6 +1465,92 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     }
   }
 
+  private val browseScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+  private val mainHandler = Handler(Looper.getMainLooper())
+
+  /** Downloads: books in progress first (most recent), then not started, then finished; then podcasts */
+  private fun buildDownloadsBrowseItems(): MutableList<MediaBrowserCompat.MediaItem> {
+    val localBooks = DeviceManager.dbManager.getLocalLibraryItems("book")
+            .filter { it.media.getAudioTracks().isNotEmpty() }
+    val localPodcasts = DeviceManager.dbManager.getLocalLibraryItems("podcast")
+    val items: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
+
+    LocalAutoMedia.sortBooks(localBooks).forEach { localLibraryItem ->
+      val progress = DeviceManager.dbManager.getLocalMediaProgress(localLibraryItem.id)
+      items += MediaBrowserCompat.MediaItem(
+              localLibraryItem.getMediaDescription(progress, ctx),
+              MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
+      )
+    }
+    LocalAutoMedia.sortPodcasts(localPodcasts).forEach { localLibraryItem ->
+      items += MediaBrowserCompat.MediaItem(
+              localLibraryItem.getMediaDescription(null, ctx),
+              MediaBrowserCompat.MediaItem.FLAG_BROWSABLE
+      )
+    }
+    return items
+  }
+
+  /**
+   * Continue: downloaded items in progress (from local progress, works offline) merged with the
+   * server's items in progress, most recently played first. Server items with a downloaded copy
+   * already in the list are skipped so the downloaded copy is played.
+   */
+  private fun buildContinueBrowseItems(): MutableList<MediaBrowserCompat.MediaItem> {
+    val entries = mutableListOf<Pair<Long, MediaBrowserCompat.MediaItem>>()
+
+    val localInProgress = LocalAutoMedia.getItemsInProgress()
+    val coveredServerIds = mutableSetOf<String>()
+    localInProgress.forEach { entry ->
+      val item = entry.target.item
+      val episode = entry.target.episode
+      item.libraryItemId?.let { libraryItemId ->
+        coveredServerIds += if (episode == null) libraryItemId else "$libraryItemId-${episode.serverEpisodeId}"
+      }
+      val description = episode?.getMediaDescription(item, entry.progress, ctx)
+              ?: item.getMediaDescription(entry.progress, ctx)
+      entries += entry.progress.lastUpdate to MediaBrowserCompat.MediaItem(description, MediaBrowserCompat.MediaItem.FLAG_PLAYABLE)
+    }
+
+    mediaManager.serverItemsInProgress.forEach { itemInProgress ->
+      val serverId = itemInProgress.libraryItemWrapper.id
+      val key = if (itemInProgress.episode != null) "$serverId-${itemInProgress.episode.id}" else serverId
+      if (!itemInProgress.isLocal && key in coveredServerIds) return@forEach
+
+      val progress: MediaProgressWrapper?
+      val mediaDescription: MediaDescriptionCompat
+      if (itemInProgress.episode != null) {
+        if (itemInProgress.isLocal) {
+          progress = DeviceManager.dbManager.getLocalMediaProgress("$serverId-${itemInProgress.episode.id}")
+        } else {
+          progress = mediaManager.serverUserMediaProgress.find {
+            it.libraryItemId == serverId && it.episodeId == itemInProgress.episode.id
+          }
+          // to show download icon
+          DeviceManager.dbManager.getLocalLibraryItemByLId(serverId)?.let { lli ->
+            val localEpisode = (lli.media as Podcast).episodes?.find {
+              it.serverEpisodeId == itemInProgress.episode.id
+            }
+            itemInProgress.episode.localEpisodeId = localEpisode?.id
+          }
+        }
+        mediaDescription = itemInProgress.episode.getMediaDescription(itemInProgress.libraryItemWrapper, progress, ctx)
+      } else {
+        if (itemInProgress.isLocal) {
+          progress = DeviceManager.dbManager.getLocalMediaProgress(serverId)
+        } else {
+          progress = mediaManager.serverUserMediaProgress.find { it.libraryItemId == serverId }
+          (itemInProgress.libraryItemWrapper as LibraryItem).localLibraryItemId =
+                  DeviceManager.dbManager.getLocalLibraryItemByLId(serverId)?.id // To show downloaded icon
+        }
+        mediaDescription = itemInProgress.libraryItemWrapper.getMediaDescription(progress, ctx)
+      }
+      entries += itemInProgress.progressLastUpdate to MediaBrowserCompat.MediaItem(mediaDescription, MediaBrowserCompat.MediaItem.FLAG_PLAYABLE)
+    }
+
+    return entries.sortedByDescending { it.first }.map { it.second }.toMutableList()
+  }
+
   override fun onLoadChildren(
           parentMediaId: String,
           result: Result<MutableList<MediaBrowserCompat.MediaItem>>
@@ -1219,105 +1559,34 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     result.detach()
 
-    // Prevent crashing if app is restarted while browsing
-    if ((parentMediaId != DOWNLOADS_ROOT && parentMediaId != AUTO_MEDIA_ROOT) && !firstLoadDone) {
+    // Prevent crashing if app is restarted while browsing.
+    // Downloads and Continue can be built from local data, so they don't need the server load.
+    if ((parentMediaId != DOWNLOADS_ROOT && parentMediaId != AUTO_MEDIA_ROOT && parentMediaId != CONTINUE_ROOT) && !firstLoadDone) {
       result.sendResult(null)
       return
     }
 
     if (parentMediaId == DOWNLOADS_ROOT) { // Load downloads
-      val localBooks = DeviceManager.dbManager.getLocalLibraryItems("book")
-      val localPodcasts = DeviceManager.dbManager.getLocalLibraryItems("podcast")
-      val localBrowseItems: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
-
-      localBooks.forEach { localLibraryItem ->
-        if (localLibraryItem.media.getAudioTracks().isNotEmpty()) {
-          val progress = DeviceManager.dbManager.getLocalMediaProgress(localLibraryItem.id)
-          val description = localLibraryItem.getMediaDescription(progress, ctx)
-
-          localBrowseItems +=
-                  MediaBrowserCompat.MediaItem(
-                          description,
-                          MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
-                  )
+      // Built off the main thread: reads the local database and decodes cover art
+      browseScope.launch {
+        val items = try {
+          buildDownloadsBrowseItems()
+        } catch (e: Exception) {
+          AbsLogger.error(tag, "onLoadChildren: Failed to load downloads: $e")
+          mutableListOf()
         }
+        mainHandler.post { result.sendResult(items) }
       }
-
-      localPodcasts.forEach { localLibraryItem ->
-        val mediaDescription = localLibraryItem.getMediaDescription(null, ctx)
-        localBrowseItems +=
-                MediaBrowserCompat.MediaItem(
-                        mediaDescription,
-                        MediaBrowserCompat.MediaItem.FLAG_BROWSABLE
-                )
-      }
-
-      result.sendResult(localBrowseItems)
     } else if (parentMediaId == CONTINUE_ROOT) {
-      val localBrowseItems: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
-      mediaManager.serverItemsInProgress.forEach { itemInProgress ->
-        val progress: MediaProgressWrapper?
-        val mediaDescription: MediaDescriptionCompat
-        if (itemInProgress.episode != null) {
-          if (itemInProgress.isLocal) {
-            progress =
-                    DeviceManager.dbManager.getLocalMediaProgress(
-                            "${itemInProgress.libraryItemWrapper.id}-${itemInProgress.episode.id}"
-                    )
-          } else {
-            progress =
-                    mediaManager.serverUserMediaProgress.find {
-                      it.libraryItemId == itemInProgress.libraryItemWrapper.id &&
-                              it.episodeId == itemInProgress.episode.id
-                    }
-
-            // to show download icon
-            val localLibraryItem =
-                    DeviceManager.dbManager.getLocalLibraryItemByLId(
-                            itemInProgress.libraryItemWrapper.id
-                    )
-            localLibraryItem?.let { lli ->
-              val localEpisode =
-                      (lli.media as Podcast).episodes?.find {
-                        it.serverEpisodeId == itemInProgress.episode.id
-                      }
-              itemInProgress.episode.localEpisodeId = localEpisode?.id
-            }
-          }
-          mediaDescription =
-                  itemInProgress.episode.getMediaDescription(
-                          itemInProgress.libraryItemWrapper,
-                          progress,
-                          ctx
-                  )
-        } else {
-          if (itemInProgress.isLocal) {
-            progress =
-                    DeviceManager.dbManager.getLocalMediaProgress(
-                            itemInProgress.libraryItemWrapper.id
-                    )
-          } else {
-            progress =
-                    mediaManager.serverUserMediaProgress.find {
-                      it.libraryItemId == itemInProgress.libraryItemWrapper.id
-                    }
-
-            val localLibraryItem =
-                    DeviceManager.dbManager.getLocalLibraryItemByLId(
-                            itemInProgress.libraryItemWrapper.id
-                    )
-            (itemInProgress.libraryItemWrapper as LibraryItem).localLibraryItemId =
-                    localLibraryItem?.id // To show downloaded icon
-          }
-          mediaDescription = itemInProgress.libraryItemWrapper.getMediaDescription(progress, ctx)
+      browseScope.launch {
+        val items = try {
+          buildContinueBrowseItems()
+        } catch (e: Exception) {
+          AbsLogger.error(tag, "onLoadChildren: Failed to load continue items: $e")
+          mutableListOf()
         }
-        localBrowseItems +=
-                MediaBrowserCompat.MediaItem(
-                        mediaDescription,
-                        MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
-                )
+        mainHandler.post { result.sendResult(items) }
       }
-      result.sendResult(localBrowseItems)
     } else if (parentMediaId == AUTO_MEDIA_ROOT) {
       Log.d(tag, "Trying to initialize browseTree.")
       if (!this::browseTree.isInitialized || forceReloadingAndroidAuto) {
@@ -1331,7 +1600,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
                           this,
                           mediaManager.serverItemsInProgress,
                           mediaManager.serverLibraries,
-                          mediaManager.allLibraryPersonalizationsDone
+                          mediaManager.allLibraryPersonalizationsDone,
+                          LocalAutoMedia.getItemsInProgress().isNotEmpty()
                   )
           onBrowseTreeInitialized()
           val children =
@@ -1366,7 +1636,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
                         this,
                         mediaManager.serverItemsInProgress,
                         mediaManager.serverLibraries,
-                        mediaManager.allLibraryPersonalizationsDone
+                        mediaManager.allLibraryPersonalizationsDone,
+                        LocalAutoMedia.getItemsInProgress().isNotEmpty()
                 )
         onBrowseTreeInitialized()
         val children =
@@ -1989,35 +2260,57 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
           result: Result<MutableList<MediaBrowserCompat.MediaItem>>
   ) {
     result.detach()
-    if (cachedSearch != query) {
-      Log.d(tag, "Search bundle: $extras")
-      var foundBooks: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
-      var foundPodcasts: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
-      var foundSeries: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
-      var foundAuthors: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
+    // Cache is per server/library state so it isn't stale after connecting or switching servers
+    val cacheKey = "$query|${DeviceManager.serverConnectionConfigId}|${mediaManager.serverLibraries.size}"
+    if (cachedSearch == cacheKey) {
+      result.sendResult(cachedSearchResults)
+      return
+    }
 
+    // Runs off the main thread: server searches are network calls (previously runBlocking here risked ANRs)
+    browseScope.launch {
+      Log.d(tag, "Search bundle: $extras")
+      val found: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
+
+      // Downloaded items first, searchable offline
+      try {
+        val downloadsTitle = getString(R.string.auto_group_downloads)
+        LocalAutoMedia.search(query).forEach { target ->
+          val item = target.item
+          val description = item.getMediaDescription(DeviceManager.dbManager.getLocalMediaProgress(item.id), ctx, downloadsTitle)
+          val flag = if (item.isPodcast) MediaBrowserCompat.MediaItem.FLAG_BROWSABLE else MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
+          found += MediaBrowserCompat.MediaItem(description, flag)
+        }
+      } catch (e: Exception) {
+        AbsLogger.error(tag, "onSearch: Local search failed: $e")
+      }
+
+      val foundBooks: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
+      val foundSeries: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
+      val foundAuthors: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
       mediaManager.serverLibraries.forEach { serverLibrary ->
-        runBlocking {
-          // Skip searching library if it doesn't have any audio files
-          if (serverLibrary.stats?.numAudioFiles == 0) return@runBlocking
+        // Skip searching library if it doesn't have any audio files
+        if (serverLibrary.stats?.numAudioFiles == 0) return@forEach
+        try {
           val searchResult = mediaManager.doSearch(serverLibrary.id, query)
-          for (resultData in searchResult.entries.iterator()) {
-            when (resultData.key) {
-              "book" -> foundBooks.addAll(resultData.value)
-              "series" -> foundSeries.addAll(resultData.value)
-              "authors" -> foundAuthors.addAll(resultData.value)
-              "podcast" -> foundPodcasts.addAll(resultData.value)
-            }
-          }
+          searchResult["book"]?.let { foundBooks.addAll(it) }
+          searchResult["series"]?.let { foundSeries.addAll(it) }
+          searchResult["authors"]?.let { foundAuthors.addAll(it) }
+        } catch (e: Exception) {
+          AbsLogger.error(tag, "onSearch: Server search failed for library ${serverLibrary.id}: $e")
         }
       }
-      foundBooks.addAll(foundSeries)
-      foundBooks.addAll(foundAuthors)
-      cachedSearchResults = foundBooks
+      found.addAll(foundBooks)
+      found.addAll(foundSeries)
+      found.addAll(foundAuthors)
+
+      mainHandler.post {
+        cachedSearch = cacheKey
+        cachedSearchResults = found
+        result.sendResult(found)
+        Log.d(tag, "onSearch: Done (${found.size} results)")
+      }
     }
-    result.sendResult(cachedSearchResults)
-    cachedSearch = query
-    Log.d(tag, "onSearch: Done")
   }
 
   //

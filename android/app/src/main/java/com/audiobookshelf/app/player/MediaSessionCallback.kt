@@ -19,44 +19,34 @@ class MediaSessionCallback(var playerNotificationService:PlayerNotificationServi
 
   override fun onPrepare() {
     Log.d(tag, "ON PREPARE MEDIA SESSION COMPAT")
-    playerNotificationService.mediaManager.getFirstItem()?.let { li ->
-      playerNotificationService.mediaManager.play(li, null, playerNotificationService.getPlayItemRequestPayload(false)) {
-        if (it == null) {
-          Log.e(tag, "Failed to play library item")
-        } else {
-          val playbackRate = playerNotificationService.mediaManager.getSavedPlaybackRate()
-          Handler(Looper.getMainLooper()).post {
-            playerNotificationService.preparePlayer(it,true, playbackRate)
-          }
-        }
-      }
-    }
+    // Load the last played item paused (Android Auto calls this when connecting). Android Auto's
+    // "Start music automatically" setting sends play afterwards if the user wants autoplay.
+    playerNotificationService.prepareLastSession(false)
   }
 
   override fun onPlay() {
     Log.d(tag, "ON PLAY MEDIA SESSION COMPAT")
-    playerNotificationService.play()
+    if (playerNotificationService.currentPlaybackSession == null) {
+      // Nothing loaded (e.g. service started by Android Auto): resume the last played item
+      playerNotificationService.prepareLastSession(true)
+    } else {
+      playerNotificationService.play()
+    }
   }
 
   override fun onPrepareFromSearch(query: String?, extras: Bundle?) {
     Log.d(tag, "ON PREPARE FROM SEARCH $query")
-    super.onPrepareFromSearch(query, extras)
+    playerNotificationService.playFromSearch(query, extras, false)
   }
 
   override fun onPlayFromSearch(query: String?, extras: Bundle?) {
     Log.d(tag, "ON PLAY FROM SEARCH $query")
-    playerNotificationService.mediaManager.getFromSearch(query)?.let { li ->
-      playerNotificationService.mediaManager.play(li, null, playerNotificationService.getPlayItemRequestPayload(false)) {
-        if (it == null) {
-           Log.e(tag, "Failed to play library item")
-        } else {
-          val playbackRate = playerNotificationService.mediaManager.getSavedPlaybackRate()
-          Handler(Looper.getMainLooper()).post {
-            playerNotificationService.preparePlayer(it, true, playbackRate)
-          }
-        }
-      }
-    }
+    playerNotificationService.playFromSearch(query, extras, true)
+  }
+
+  override fun onSkipToQueueItem(id: Long) {
+    Log.d(tag, "ON SKIP TO QUEUE ITEM $id")
+    playerNotificationService.skipToQueueItem(id)
   }
 
   override fun onPause() {
@@ -85,6 +75,12 @@ class MediaSessionCallback(var playerNotificationService:PlayerNotificationServi
   }
 
   override fun onSeekTo(pos: Long) {
+    // With chapters, Android Auto reports/sends positions relative to the current chapter
+    val chapter = playerNotificationService.getCurrentBookChapter()
+    if (chapter != null) {
+      playerNotificationService.seekPlayer(chapter.startMs + pos)
+      return
+    }
     val currentTrackStartOffset = playerNotificationService.getCurrentTrackStartOffsetMs()
     playerNotificationService.seekPlayer(currentTrackStartOffset + pos)
   }
@@ -114,7 +110,8 @@ class MediaSessionCallback(var playerNotificationService:PlayerNotificationServi
     var podcastEpisode: PodcastEpisode? = null
 
     if (mediaId.isNullOrEmpty()) {
-      libraryItemWrapper = playerNotificationService.mediaManager.getFirstItem()
+      playerNotificationService.prepareLastSession(true)
+      return
     } else {
       val libraryItemWithEpisode = playerNotificationService.mediaManager.getPodcastWithEpisodeByEpisodeId(mediaId)
       if (libraryItemWithEpisode != null) {

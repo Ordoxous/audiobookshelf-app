@@ -661,7 +661,8 @@ class MediaManager(private var apiHandler: ApiHandler, var ctx: Context) {
               selectedLibraryItemId = libraryItemWrapper.id
               selectedPodcast = podcast
 
-              val children = podcast.episodes?.map { podcastEpisode ->
+              // Newest first, matching the server podcast episode list
+              val children = podcast.episodes?.sortedByDescending { it.publishedAt ?: 0L }?.map { podcastEpisode ->
                 Log.d(tag, "Local Podcast Episode ${podcastEpisode.title} | ${podcastEpisode.id}")
 
                 val progress = DeviceManager.dbManager.getLocalMediaProgress("${libraryItemWrapper.id}-${podcastEpisode.id}")

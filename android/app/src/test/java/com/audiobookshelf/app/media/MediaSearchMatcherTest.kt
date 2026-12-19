@@ -1,0 +1,71 @@
+package com.audiobookshelf.app.media
+
+import com.audiobookshelf.app.media.MediaSearchMatcher.Candidate
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class MediaSearchMatcherTest {
+  private val library = listOf(
+    Candidate("hobbit", "The Hobbit", "J.R.R. Tolkien"),
+    Candidate("fellowship", "The Fellowship of the Ring", "J.R.R. Tolkien", "The Lord of the Rings #1", lastPlayed = 100, inProgress = true),
+    Candidate("hp1", "Harry Potter and the Philosopher's Stone", "J.K. Rowling", "Harry Potter #1", finished = true),
+    Candidate("hp2", "Harry Potter and the Chamber of Secrets", "J.K. Rowling", "Harry Potter #2", lastPlayed = 50, inProgress = true),
+    Candidate("mistborn", "Mistborn: The Final Empire", "Brandon Sanderson", "Mistborn #1", lastPlayed = 10),
+    Candidate("wok", "The Way of Kings", "Brandon Sanderson", "The Stormlight Archive #1", lastPlayed = 200, inProgress = true),
+    Candidate("leviathan", "Leviathan Wakes", "James S. A. Corey", "The Expanse #1"),
+    Candidate("jungle", "The Jungle Book", "Rudyard Kipling"),
+    Candidate("dune", "Dune", "Frank Herbert")
+  )
+
+  private fun best(query: String) = MediaSearchMatcher.bestMatch(library, MediaSearchMatcher.parseQuery(query))
+
+  @Test fun exactTitle() = assertEquals("hobbit", best("The Hobbit"))
+
+  @Test fun partialTitle() = assertEquals("hobbit", best("hobbit"))
+
+  @Test fun shortExactTitle() = assertEquals("dune", best("dune"))
+
+  @Test fun punctuationAndApostrophes() = assertEquals("hp1", best("harry potter and the philosophers stone"))
+
+  @Test fun misheardWord() = assertEquals("hp1", best("harry potter and the philosopher stone"))
+
+  @Test fun subtitleColon() = assertEquals("mistborn", best("mistborn the final empire"))
+
+  @Test fun fillerWordsAreStripped() = assertEquals("leviathan", best("play leviathan wakes audiobook on audiobookshelf"))
+
+  @Test fun bookInTitleIsKept() = assertEquals("jungle", best("the jungle book"))
+
+  @Test fun authorOnlyPrefersMostRecentInProgress() = assertEquals("wok", best("brandon sanderson"))
+
+  @Test fun titleByAuthor() = assertEquals("hobbit", best("the hobbit by tolkien"))
+
+  @Test fun seriesNamePrefersInProgress() = assertEquals("hp2", best("harry potter"))
+
+  @Test fun seriesOnlyQuery() = assertEquals("leviathan", best("the expanse"))
+
+  @Test fun extrasTitleHintWins() {
+    val parsed = MediaSearchMatcher.parseQuery("something else", titleHint = "Dune")
+    assertEquals("dune", MediaSearchMatcher.bestMatch(library, parsed))
+  }
+
+  @Test fun noMatch() = assertNull(best("zzzz qqqq"))
+
+  @Test fun emptyQuery() = assertNull(best(""))
+
+  @Test fun accentsIgnored() {
+    val items = listOf(Candidate("eon", "Éon", "Greg Bear"))
+    assertEquals("eon", MediaSearchMatcher.bestMatch(items, MediaSearchMatcher.parseQuery("eon")))
+  }
+
+  @Test fun nonLatinTitles() {
+    val items = listOf(Candidate("ru", "Мастер и Маргарита", "Михаил Булгаков"), Candidate("hobbit", "The Hobbit"))
+    assertEquals("ru", MediaSearchMatcher.bestMatch(items, MediaSearchMatcher.parseQuery("мастер и маргарита")))
+  }
+
+  @Test fun levenshtein() {
+    assertEquals(0, MediaSearchMatcher.levenshtein("abc", "abc"))
+    assertEquals(3, MediaSearchMatcher.levenshtein("kitten", "sitting"))
+    assertEquals(4, MediaSearchMatcher.levenshtein("", "dune"))
+  }
+}
