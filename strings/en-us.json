@@ -254,6 +254,8 @@
   "LabelShakeSensitivity": "Shake sensitivity",
   "LabelShowAll": "Show All",
   "LabelSize": "Size",
+  "LabelSkipButtonsJump": "Next/previous buttons jump instead of skipping chapters",
+  "LabelSkipButtonsJumpHelp": "The next and previous buttons on the car screen, steering wheel and lock screen jump forward and back by your jump times instead of skipping to the next or previous chapter.",
   "LabelSleepTimer": "Sleep timer",
   "LabelSleepTimerAlmostDoneChime": "Play a chime when almost finished",
   "LabelSleepTimerAlmostDoneChimeHelp": "Play a chime when the sleep timer has 30 seconds remaining",

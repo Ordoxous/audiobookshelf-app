@@ -61,6 +61,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlinx.coroutines.runBlocking
 
 const val SLEEP_TIMER_WAKE_UP_EXPIRATION = 120000L // 2m
@@ -431,6 +433,10 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     mediaSessionConnector.invalidateMediaSessionMetadata()
     mediaSessionConnector.setCustomErrorMessage(null) // Clear a previous "no search match" error
     publishQueue()
+    preparedStartMs = playbackSession.currentTimeMs
+    preparedLocalProgressUpdate = if (playbackSession.isLocal) {
+      DeviceManager.dbManager.getLocalMediaProgress(playbackSession.localMediaProgressId)?.lastUpdate ?: 0L
+    } else 0L
 
     AbsLogger.info("PlayerNotificationService", "preparePlayer: Started playback session for item ${currentPlaybackSession?.mediaItemId}. MediaPlayer ${currentPlaybackSession?.mediaPlayer}")
     // Notify client
@@ -946,6 +952,10 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   fun skipToPrevious() {
+    if (deviceSettings.skipButtonsJump) {
+      jumpBackward()
+      return
+    }
     val session = currentPlaybackSession
     val now = getCurrentTime()
     val ch = session?.getChapterForTime(now)
@@ -963,6 +973,10 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   fun skipToNext() {
+    if (deviceSettings.skipButtonsJump) {
+      jumpForward()
+      return
+    }
     val next = currentPlaybackSession?.getNextChapterForTime(getCurrentTime())
     if (next != null) {
       seekPlayer(next.startMs)
@@ -1088,8 +1102,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
               PlaybackStateCompat.ACTION_PLAY or
               PlaybackStateCompat.ACTION_PAUSE
       val session = currentPlaybackSession
-      // Previous/next chapter buttons (Android Auto, Bluetooth, lock screen)
-      if (session?.chapters?.isNotEmpty() == true) {
+      // Previous/next chapter buttons (Android Auto, Bluetooth, lock screen), or jump buttons
+      if (session != null && (deviceSettings.skipButtonsJump || session.chapters.isNotEmpty())) {
         actions = actions or
                 PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
                 PlaybackStateCompat.ACTION_SKIP_TO_NEXT
@@ -1129,9 +1143,87 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   private var isResumingLastSession = false
   private var resumePlayWhenReady = false
 
-  private fun startLocalTarget(target: LocalAutoMedia.Target, playWhenReady: Boolean) {
+  private fun startLocalTarget(target: LocalAutoMedia.Target, playWhenReady: Boolean, isResume: Boolean = false) {
     val session = target.item.getPlaybackSession(target.episode, getDeviceInfo())
     preparePlayer(session, playWhenReady, mediaManager.getSavedPlaybackRate())
+    if (isResume) {
+      DeviceManager.dbManager.getLocalMediaProgress(target.progressId)?.let { armResumeRewind(it.lastUpdate) }
+    }
+  }
+
+  /**
+   * Auto-rewind normally uses the in-memory pause time, which is lost when the service stops (e.g. the
+   * car was switched off). When resuming the last session, treat the last progress save as the pause
+   * so the first play rewinds by the usual amount (clamped to the chapter start, respects the
+   * disable auto-rewind setting).
+   */
+  private fun armResumeRewind(lastUpdate: Long) {
+    if (lastUpdate in 1 until System.currentTimeMillis()) {
+      PlayerListener.lastPauseTime = lastUpdate
+    }
+  }
+
+  private val isSyncingLocalProgress = AtomicBoolean(false)
+  @Volatile private var lastLocalProgressSyncAt = 0L
+  // Local progress of the prepared download when it was loaded, used to tell whether a sync brought newer progress
+  @Volatile private var preparedLocalProgressUpdate = 0L
+  @Volatile private var preparedStartMs = 0L
+
+  /**
+   * Sends listening done offline (saved local sessions) to the server and pulls newer server progress
+   * into downloads, the same as the app UI does when it connects. Lets car-only listening reach the
+   * server without opening the app. Runs at most once a minute.
+   */
+  fun syncLocalProgressWithServer() {
+    if (DeviceManager.serverConnectionConfig == null) return
+    if (System.currentTimeMillis() - lastLocalProgressSyncAt < 60_000L) return
+    if (!isSyncingLocalProgress.compareAndSet(false, true)) return
+    lastLocalProgressSyncAt = System.currentTimeMillis()
+    AbsLogger.info(tag, "syncLocalProgressWithServer: Syncing local progress with ${DeviceManager.serverConnectionConfigName}")
+
+    apiHandler.syncLocalMediaProgressForUser {
+      mainHandler.post { applySyncedProgressToPreparedSession() }
+
+      val savedSessions = DeviceManager.dbManager.getPlaybackSessions()
+              .filter { it.serverConnectionConfigId == DeviceManager.serverConnectionConfigId }
+      if (savedSessions.isEmpty()) {
+        isSyncingLocalProgress.set(false)
+        return@syncLocalMediaProgressForUser
+      }
+      apiHandler.sendSyncLocalSessions(savedSessions) { success, errorMsg ->
+        if (success) {
+          AbsLogger.info(tag, "syncLocalProgressWithServer: Sent ${savedSessions.size} saved local sessions")
+          savedSessions.forEach { DeviceManager.dbManager.removePlaybackSession(it.id) }
+        } else {
+          AbsLogger.error(tag, "syncLocalProgressWithServer: Failed to send local sessions ($errorMsg)")
+        }
+        isSyncingLocalProgress.set(false)
+      }
+    }
+  }
+
+  /**
+   * If a sync pulled newer progress (e.g. listened on another device) for the download that is loaded
+   * but hasn't been played or moved yet, move to the new position. Otherwise the next progress save
+   * would write the old position back over it.
+   */
+  private fun applySyncedProgressToPreparedSession() {
+    val session = currentPlaybackSession ?: return
+    if (!session.isLocal || currentPlayer.isPlaying) return
+    if (abs(getCurrentTime() - preparedStartMs) > 2000L) return // already played or moved
+    val progress = DeviceManager.dbManager.getLocalMediaProgress(session.localMediaProgressId) ?: return
+    if (progress.lastUpdate <= preparedLocalProgressUpdate || progress.isFinished) return
+    val newTimeMs = (progress.currentTime * 1000).toLong()
+    if (abs(newTimeMs - preparedStartMs) < 2000L) return
+
+    AbsLogger.info(tag, "applySyncedProgressToPreparedSession: Server progress is newer, moving \"${session.displayTitle}\" from ${preparedStartMs}ms to ${newTimeMs}ms")
+    session.currentTime = progress.currentTime
+    mediaProgressSyncer.currentPlaybackSession?.currentTime = progress.currentTime
+    preparedLocalProgressUpdate = progress.lastUpdate
+    preparedStartMs = newTimeMs
+    seekPlayer(newTimeMs)
+    // The seek reset auto-rewind; base it on when that progress was saved
+    armResumeRewind(progress.lastUpdate)
   }
 
   /**
@@ -1156,7 +1248,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     val lastSessionTarget = LocalAutoMedia.getLastSessionTarget()
     if (lastSessionTarget != null) {
       AbsLogger.info(tag, "prepareLastSession: Resuming downloaded item ${lastSessionTarget.item.title} (playWhenReady=$playWhenReady)")
-      startLocalTarget(lastSessionTarget, playWhenReady)
+      startLocalTarget(lastSessionTarget, playWhenReady, isResume = true)
       return
     }
 
@@ -1174,7 +1266,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
           val fallback = LocalAutoMedia.getItemsInProgress().firstOrNull()?.target
           if (fallback != null) {
             AbsLogger.info(tag, "prepareLastSession: Resuming most recent download in progress ${fallback.item.title}")
-            startLocalTarget(fallback, resumePlayWhenReady)
+            startLocalTarget(fallback, resumePlayWhenReady, isResume = true)
           } else {
             Log.w(tag, "prepareLastSession: Nothing to resume")
           }
@@ -1609,30 +1701,31 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       Log.d(tag, "Trying to initialize browseTree.")
       if (!this::browseTree.isInitialized || forceReloadingAndroidAuto) {
         forceReloadingAndroidAuto = false
-        AbsLogger.info(tag, "onLoadChildren: Loading Android Auto items")
+        // Answer straight away from local data (Continue, Downloads and any server data already
+        // loaded). Checking the server takes up to a few seconds per saved server when it can't be
+        // reached (e.g. a home server while on mobile data); server menus are added once loaded.
+        browseTree =
+                BrowseTree(
+                        this,
+                        mediaManager.serverItemsInProgress,
+                        mediaManager.serverLibraries,
+                        mediaManager.allLibraryPersonalizationsDone,
+                        LocalAutoMedia.getItemsInProgress().isNotEmpty()
+                )
+        onBrowseTreeInitialized()
+        val localChildren =
+                browseTree[parentMediaId]?.map { item ->
+                  MediaBrowserCompat.MediaItem(item.description, MediaBrowserCompat.MediaItem.FLAG_BROWSABLE)
+                }
+        result.sendResult(localChildren as MutableList<MediaBrowserCompat.MediaItem>?)
+
+        AbsLogger.info(tag, "onLoadChildren: Sent local root, loading Android Auto server items")
         mediaManager.loadAndroidAutoItems {
-          AbsLogger.info(tag, "onLoadChildren: Loaded Android Auto data, initializing browseTree")
-
-          browseTree =
-                  BrowseTree(
-                          this,
-                          mediaManager.serverItemsInProgress,
-                          mediaManager.serverLibraries,
-                          mediaManager.allLibraryPersonalizationsDone,
-                          LocalAutoMedia.getItemsInProgress().isNotEmpty()
-                  )
-          onBrowseTreeInitialized()
-          val children =
-                  browseTree[parentMediaId]?.map { item ->
-                    Log.d(tag, "Found top menu item: ${item.description.title}")
-                    MediaBrowserCompat.MediaItem(
-                            item.description,
-                            MediaBrowserCompat.MediaItem.FLAG_BROWSABLE
-                    )
-                  }
-
-          result.sendResult(children as MutableList<MediaBrowserCompat.MediaItem>?)
+          AbsLogger.info(tag, "onLoadChildren: Loaded Android Auto data, refreshing root")
           firstLoadDone = true
+          // The refresh rebuilds browseTree from the loaded server data (else branch below)
+          notifyChildrenChanged("/")
+          if (mediaManager.serverLibraries.isNotEmpty()) syncLocalProgressWithServer()
           if (mediaManager.serverLibraries.isNotEmpty()) {
             AbsLogger.info(tag, "onLoadChildren: Android Auto fetching personalized data for all libraries")
             mediaManager.populatePersonalizedDataForAllLibraries {
@@ -2417,6 +2510,9 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
                 ) {
                   forceReloadingAndroidAuto = true
                   notifyChildrenChanged("/")
+                } else if (isUnmeteredNetwork) {
+                  // e.g. arriving home: send listening done offline to the server (throttled)
+                  syncLocalProgressWithServer()
                 }
               }
             }
@@ -2505,17 +2601,14 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     override fun getCustomAction(player: Player): PlaybackStateCompat.CustomAction? {
       val playbackRate = mediaManager.getSavedPlaybackRate()
 
-      // Rounding values in the event a non preset value (.5, 1, 1.2, 1.5, 2, 3) is selected in the
-      // phone app
+      // Show the icon of the closest preset when a non preset speed is set in the phone app
       val drawable: Int =
-              when (playbackRate) {
-                in 0.5f..0.7f -> R.drawable.ic_play_speed_0_5x
-                in 0.8f..1.0f -> R.drawable.ic_play_speed_1_0x
-                in 1.1f..1.3f -> R.drawable.ic_play_speed_1_2x
-                in 1.4f..1.7f -> R.drawable.ic_play_speed_1_5x
-                in 1.8f..2.4f -> R.drawable.ic_play_speed_2_0x
-                in 2.5f..3.0f -> R.drawable.ic_play_speed_3_0x
-                // anything set above 3 will be show the 3x to save from creating 100 icons
+              when (PlaybackSpeedCycle.nearest(playbackRate)) {
+                0.5f -> R.drawable.ic_play_speed_0_5x
+                1.0f -> R.drawable.ic_play_speed_1_0x
+                1.2f -> R.drawable.ic_play_speed_1_2x
+                1.5f -> R.drawable.ic_play_speed_1_5x
+                2.0f -> R.drawable.ic_play_speed_2_0x
                 else -> R.drawable.ic_play_speed_3_0x
               }
       val customActionExtras = Bundle()

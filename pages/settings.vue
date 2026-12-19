@@ -173,6 +173,13 @@
           <ui-text-input :value="androidAutoBrowseSeriesSequenceOrderOption" readonly append-icon="expand_more" style="max-width: 200px" />
         </div>
       </div>
+      <div class="flex items-center py-3">
+        <div class="w-10 flex justify-center" @click="toggleSkipButtonsJump">
+          <ui-toggle-switch v-model="settings.skipButtonsJump" @input="saveSettings" />
+        </div>
+        <p class="pl-4">{{ $strings.LabelSkipButtonsJump }}</p>
+        <span class="material-symbols text-xl ml-2" @click.stop="showInfo('skipButtonsJump')">info</span>
+      </div>
     </template>
 
     <div v-show="loading" class="w-full h-full absolute top-0 left-0 flex items-center justify-center z-10">
@@ -223,7 +230,8 @@ export default {
         downloadUsingCellular: 'ALWAYS',
         streamingUsingCellular: 'ALWAYS',
         androidAutoBrowseLimitForGrouping: 100,
-        androidAutoBrowseSeriesSequenceOrder: 'ASC'
+        androidAutoBrowseSeriesSequenceOrder: 'ASC',
+        skipButtonsJump: false
       },
       theme: 'dark',
       lockCurrentOrientation: false,
@@ -259,6 +267,10 @@ export default {
         androidAutoBrowseLimitForGrouping: {
           name: this.$strings.LabelAndroidAutoBrowseLimitForGrouping,
           message: this.$strings.LabelAndroidAutoBrowseLimitForGroupingHelp
+        },
+        skipButtonsJump: {
+          name: this.$strings.LabelSkipButtonsJump,
+          message: this.$strings.LabelSkipButtonsJumpHelp
         }
       },
       hapticFeedbackItems: [
@@ -599,6 +611,10 @@ export default {
       this.settings.enableSleepTimerAlmostDoneChime = !this.settings.enableSleepTimerAlmostDoneChime
       this.saveSettings()
     },
+    toggleSkipButtonsJump() {
+      this.settings.skipButtonsJump = !this.settings.skipButtonsJump
+      this.saveSettings()
+    },
     toggleDisableAutoRewind() {
       this.settings.disableAutoRewind = !this.settings.disableAutoRewind
       this.saveSettings()
@@ -671,6 +687,7 @@ export default {
 
       this.settings.androidAutoBrowseLimitForGrouping = deviceSettings.androidAutoBrowseLimitForGrouping
       this.settings.androidAutoBrowseSeriesSequenceOrder = deviceSettings.androidAutoBrowseSeriesSequenceOrder || 'ASC'
+      this.settings.skipButtonsJump = !!deviceSettings.skipButtonsJump
     },
     async init() {
       this.loading = true

@@ -172,7 +172,10 @@ data class DeviceSettings(
         var downloadUsingCellular: DownloadUsingCellularSetting,
         var streamingUsingCellular: StreamingUsingCellularSetting,
         var androidAutoBrowseLimitForGrouping: Int,
-        var androidAutoBrowseSeriesSequenceOrder: AndroidAutoBrowseSeriesSequenceOrderSetting
+        var androidAutoBrowseSeriesSequenceOrder: AndroidAutoBrowseSeriesSequenceOrderSetting,
+        // Next/previous (car screen, steering wheel, lock screen) jump back/forward instead of
+        // skipping chapters
+        var skipButtonsJump: Boolean = false
 ) {
   companion object {
     // Static method to get default device settings
