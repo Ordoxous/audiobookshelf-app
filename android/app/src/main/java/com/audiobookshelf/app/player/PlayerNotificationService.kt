@@ -179,7 +179,30 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     isStarted = true
     Log.d(tag, "onStartCommand $startId")
 
+    // A null intent means the system restarted this sticky service after killing it (low memory,
+    // nightly maintenance, WebView update, #2115). Restore the book that was playing, paused, so the
+    // notification, lock screen and car controls can resume it. Starting playback by itself isn't
+    // allowed from the background on newer Android versions, and could surprise the listener anyway.
+    if (intent == null && currentPlaybackSession == null) {
+      mainHandler.post {
+        if (currentPlaybackSession == null && wasListeningRecently(RESTORE_AFTER_KILL_MAX_AGE_MS)) {
+          AbsLogger.info(tag, "onStartCommand: Restarted by the system, restoring last session paused")
+          prepareLastSession(false)
+        }
+      }
+    }
+
     return START_STICKY
+  }
+
+  // Restore only if listening stopped at most this long ago, to avoid a stale paused notification
+  private val RESTORE_AFTER_KILL_MAX_AGE_MS = 60L * 60 * 1000
+
+  /** Something was played here within [maxAgeMs] (last session or downloaded item progress) */
+  private fun wasListeningRecently(maxAgeMs: Long): Boolean {
+    val lastSessionAt = DeviceManager.deviceData.lastPlaybackSession?.updatedAt ?: 0L
+    val lastLocalAt = DeviceManager.dbManager.getAllLocalMediaProgress().maxOfOrNull { it.lastUpdate } ?: 0L
+    return System.currentTimeMillis() - maxOf(lastSessionAt, lastLocalAt) <= maxAgeMs
   }
 
   @Deprecated("Deprecated in Java")
@@ -1443,10 +1466,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       AbsLogger.info(tag, "shouldPrepareOnConnect: Other audio is playing, not preparing")
       return false
     }
-    val lastSessionAt = DeviceManager.deviceData.lastPlaybackSession?.updatedAt ?: 0L
-    val lastLocalAt = DeviceManager.dbManager.getAllLocalMediaProgress().maxOfOrNull { it.lastUpdate } ?: 0L
-    val lastListened = maxOf(lastSessionAt, lastLocalAt)
-    if (System.currentTimeMillis() - lastListened > PREPARE_ON_CONNECT_MAX_AGE_MS) {
+    if (!wasListeningRecently(PREPARE_ON_CONNECT_MAX_AGE_MS)) {
       AbsLogger.info(tag, "shouldPrepareOnConnect: Nothing listened to in the last 7 days, not preparing")
       return false
     }

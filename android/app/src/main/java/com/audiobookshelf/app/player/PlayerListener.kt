@@ -4,6 +4,7 @@ import android.util.Log
 import com.audiobookshelf.app.data.PlaybackSession
 import com.audiobookshelf.app.data.PlayerState
 import com.audiobookshelf.app.device.DeviceManager
+import com.audiobookshelf.app.plugins.AbsLogger
 import com.google.android.exoplayer2.PlaybackException
 import com.google.android.exoplayer2.Player
 
@@ -15,6 +16,10 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
   companion object {
     var lastPauseTime: Long = 0   //ms
     var lazyIsPlaying: Boolean = false
+    // Paused because another app or the car took audio focus (navigation prompt, call, Assistant)
+    var pausedByInterruption: Boolean = false
+    // Minimum rewind after such an interruption, so the sentence it cut off is heard again
+    const val INTERRUPTION_REWIND_MS = 3000L
   }
 
   override fun onPlayerError(error: PlaybackException) {
@@ -37,6 +42,13 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
     } else {
       Log.d(tag, "onPositionDiscontinuity: oldPosition=${oldPosition.positionMs}/${oldPosition.mediaItemIndex}, newPosition=${newPosition.positionMs}/${newPosition.mediaItemIndex}, isPlaying=${playerNotificationService.currentPlayer.isPlaying}, reason=$reason")
     }
+  }
+
+  override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+    val interrupted = playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_TRANSIENT_AUDIO_FOCUS_LOSS
+    if (interrupted) pausedByInterruption = true
+    // Logged to the app's logs: shows what the car sends (e.g. while reversing) when diagnosing
+    AbsLogger.info("PlayerListener", "Playback suppression changed: reason=$playbackSuppressionReason (interrupted=$interrupted)")
   }
 
   override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -65,6 +77,8 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
       if (lastPauseTime > 0 && DeviceManager.deviceData.deviceSettings?.disableAutoRewind != true) {
         Log.d(tag, "SeekBackTime: playing started now set seek back time $lastPauseTime")
         var seekBackTime = calcPauseSeekBackTime()
+        if (pausedByInterruption) seekBackTime = maxOf(seekBackTime, INTERRUPTION_REWIND_MS)
+        pausedByInterruption = false
         if (seekBackTime > 0) {
           // Current chapter is used so that seek back does not go back to the previous chapter
           val currentChapter = playerNotificationService.getCurrentBookChapter()
