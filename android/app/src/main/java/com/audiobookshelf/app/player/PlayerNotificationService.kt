@@ -34,6 +34,7 @@ import com.audiobookshelf.app.data.DeviceInfo
 import com.audiobookshelf.app.device.DeviceManager
 import com.audiobookshelf.app.managers.DbManager
 import com.audiobookshelf.app.managers.SleepTimerManager
+import com.audiobookshelf.app.media.DownloadGrouping
 import com.audiobookshelf.app.media.LocalAutoMedia
 import com.audiobookshelf.app.media.MediaManager
 import com.audiobookshelf.app.media.MediaProgressSyncer
@@ -62,6 +63,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
+import androidx.car.app.connection.CarConnection
+import androidx.lifecycle.Observer
 import kotlin.math.abs
 import kotlinx.coroutines.runBlocking
 
@@ -206,6 +209,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     DeviceManager.widgetUpdater?.onPlayerChanged(this)
 
     chapterWatchHandler.removeCallbacksAndMessages(null)
+    carConnection?.type?.removeObserver(carConnectionObserver)
     playerNotificationManager.setPlayer(null)
     mPlayer.release()
     castPlayer?.release()
@@ -336,6 +340,21 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     initializeMPlayer()
     currentPlayer = mPlayer
+
+    carConnection = CarConnection(this).also { it.type.observeForever(carConnectionObserver) }
+  }
+
+  private var carConnection: CarConnection? = null
+  /** Connected to Android Auto (projection) or running on Android Automotive */
+  var isCarConnected = false
+    private set
+  private val carConnectionObserver = Observer<Int> { type ->
+    val connected = type == CarConnection.CONNECTION_TYPE_PROJECTION || type == CarConnection.CONNECTION_TYPE_NATIVE
+    if (connected == isCarConnected) return@Observer
+    isCarConnected = connected
+    AbsLogger.info(tag, "Car connection changed: connected=$connected (type=$type)")
+    // Voice seeks ("rewind 30 seconds") need ACTION_SEEK_TO
+    setMediaSessionConnectorPlaybackActions()
   }
 
   private fun initializeMPlayer() {
@@ -567,7 +586,9 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
                     PlaybackStateCompat.ACTION_REWIND or
                     PlaybackStateCompat.ACTION_STOP
 
-    if (deviceSettings.allowSeekingOnMediaControls) {
+    // In the car, seeking is always on so voice commands like "rewind 30 seconds" work
+    // (positions are chapter-relative, see ChapterAwarePlayer)
+    if (deviceSettings.allowSeekingOnMediaControls || isCarConnected) {
       playbackActions = playbackActions or PlaybackStateCompat.ACTION_SEEK_TO
     }
     mediaSessionConnector.setEnabledPlaybackActions(playbackActions)
@@ -1212,7 +1233,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     if (!session.isLocal || currentPlayer.isPlaying) return
     if (abs(getCurrentTime() - preparedStartMs) > 2000L) return // already played or moved
     val progress = DeviceManager.dbManager.getLocalMediaProgress(session.localMediaProgressId) ?: return
-    if (progress.lastUpdate <= preparedLocalProgressUpdate || progress.isFinished) return
+    if (progress.lastUpdate <= preparedLocalProgressUpdate || progress.isFinishedForPlayback) return
     val newTimeMs = (progress.currentTime * 1000).toLong()
     if (abs(newTimeMs - preparedStartMs) < 2000L) return
 
@@ -1584,13 +1605,22 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
             .filter { it.media.getAudioTracks().isNotEmpty() }
     val localPodcasts = DeviceManager.dbManager.getLocalLibraryItems("podcast")
     val items: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
+    val sortedBooks = LocalAutoMedia.sortBooks(localBooks)
 
-    LocalAutoMedia.sortBooks(localBooks).forEach { localLibraryItem ->
-      val progress = DeviceManager.dbManager.getLocalMediaProgress(localLibraryItem.id)
-      items += MediaBrowserCompat.MediaItem(
-              localLibraryItem.getMediaDescription(progress, ctx),
-              MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
-      )
+    if (sortedBooks.size <= deviceSettings.androidAutoBrowseLimitForGrouping) {
+      sortedBooks.forEach { items += playableDownload(it) }
+    } else {
+      // Many downloads: books in progress, then folders to browse by series, author or A–Z
+      val inProgressTitle = getString(R.string.auto_group_in_progress)
+      sortedBooks.filter { LocalAutoMedia.isInProgress(it) }.forEach { items += playableDownload(it, inProgressTitle) }
+      if (sortedBooks.any { LocalAutoMedia.seriesOf(it).isNotEmpty() }) {
+        items += downloadsFolder(DOWNLOADS_SERIES_ROOT, getString(R.string.auto_downloads_series), null,
+                getUriToAbsIconDrawable(ctx, "columns"))
+      }
+      items += downloadsFolder(DOWNLOADS_AUTHORS_ROOT, getString(R.string.auto_downloads_authors), null,
+              getUriToAbsIconDrawable(ctx, "authors"))
+      items += downloadsFolder(DOWNLOADS_ALL_ROOT, getString(R.string.auto_downloads_all), bookCount(sortedBooks.size),
+              getUriToAbsIconDrawable(ctx, "books_1"))
     }
     LocalAutoMedia.sortPodcasts(localPodcasts).forEach { localLibraryItem ->
       items += MediaBrowserCompat.MediaItem(
@@ -1599,6 +1629,58 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       )
     }
     return items
+  }
+
+  private val DOWNLOADS_SERIES_ROOT = "__DOWNLOADS__SERIES"
+  private val DOWNLOADS_AUTHORS_ROOT = "__DOWNLOADS__AUTHORS"
+  private val DOWNLOADS_ALL_ROOT = "__DOWNLOADS__ALL"
+
+  private fun bookCount(n: Int) = resources.getQuantityString(R.plurals.auto_book_count, n, n)
+
+  private fun playableDownload(item: LocalLibraryItem, groupTitle: String? = null): MediaBrowserCompat.MediaItem {
+    val progress = DeviceManager.dbManager.getLocalMediaProgress(item.id)
+    return MediaBrowserCompat.MediaItem(item.getMediaDescription(progress, ctx, groupTitle), MediaBrowserCompat.MediaItem.FLAG_PLAYABLE)
+  }
+
+  private fun downloadsFolder(mediaId: String, title: String, subtitle: String?, iconUri: Uri?, iconBitmap: Bitmap? = null): MediaBrowserCompat.MediaItem {
+    val description = MediaDescriptionCompat.Builder()
+            .setMediaId(mediaId)
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setIconUri(iconUri)
+            .setIconBitmap(iconBitmap)
+            .build()
+    return MediaBrowserCompat.MediaItem(description, MediaBrowserCompat.MediaItem.FLAG_BROWSABLE)
+  }
+
+  /** Downloads → Series / Authors / All books, and the books in one series or by one author */
+  private fun buildDownloadsSubItems(parentMediaId: String): MutableList<MediaBrowserCompat.MediaItem> {
+    val books = LocalAutoMedia.sortBooks(
+            DeviceManager.dbManager.getLocalLibraryItems("book").filter { it.media.getAudioTracks().isNotEmpty() })
+    val bySeries = { DownloadGrouping.bySeries(books, LocalAutoMedia::seriesOf) { it.title } }
+    val byAuthor = { DownloadGrouping.byAuthor(books, LocalAutoMedia::authorsOf) { it.title } }
+    // A group's icon is the cover of its first book
+    fun groupFolder(mediaId: String, name: String, groupBooks: List<LocalLibraryItem>): MediaBrowserCompat.MediaItem {
+      val cover = groupBooks.firstOrNull()?.getMediaDescription(null, ctx)
+      return downloadsFolder(mediaId, name, bookCount(groupBooks.size), cover?.iconUri, cover?.iconBitmap)
+    }
+
+    return when {
+      parentMediaId == DOWNLOADS_ALL_ROOT -> books.map { playableDownload(it) }
+      parentMediaId == DOWNLOADS_SERIES_ROOT ->
+        bySeries().map { (name, groupBooks) -> groupFolder("${DOWNLOADS_SERIES_ROOT}__$name", name, groupBooks) }
+      parentMediaId == DOWNLOADS_AUTHORS_ROOT ->
+        byAuthor().map { (name, groupBooks) -> groupFolder("${DOWNLOADS_AUTHORS_ROOT}__$name", name, groupBooks) }
+      parentMediaId.startsWith("${DOWNLOADS_SERIES_ROOT}__") -> {
+        val name = parentMediaId.removePrefix("${DOWNLOADS_SERIES_ROOT}__")
+        bySeries().firstOrNull { it.first == name }?.second.orEmpty().map { playableDownload(it) }
+      }
+      parentMediaId.startsWith("${DOWNLOADS_AUTHORS_ROOT}__") -> {
+        val name = parentMediaId.removePrefix("${DOWNLOADS_AUTHORS_ROOT}__")
+        byAuthor().firstOrNull { it.first == name }?.second.orEmpty().map { playableDownload(it) }
+      }
+      else -> emptyList()
+    }.toMutableList()
   }
 
   /**
@@ -1671,16 +1753,16 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     // Prevent crashing if app is restarted while browsing.
     // Downloads and Continue can be built from local data, so they don't need the server load.
-    if ((parentMediaId != DOWNLOADS_ROOT && parentMediaId != AUTO_MEDIA_ROOT && parentMediaId != CONTINUE_ROOT) && !firstLoadDone) {
+    if ((!parentMediaId.startsWith(DOWNLOADS_ROOT) && parentMediaId != AUTO_MEDIA_ROOT && parentMediaId != CONTINUE_ROOT) && !firstLoadDone) {
       result.sendResult(null)
       return
     }
 
-    if (parentMediaId == DOWNLOADS_ROOT) { // Load downloads
+    if (parentMediaId.startsWith(DOWNLOADS_ROOT)) { // Load downloads (and its series/author/all folders)
       // Built off the main thread: reads the local database and decodes cover art
       browseScope.launch {
         val items = try {
-          buildDownloadsBrowseItems()
+          if (parentMediaId == DOWNLOADS_ROOT) buildDownloadsBrowseItems() else buildDownloadsSubItems(parentMediaId)
         } catch (e: Exception) {
           AbsLogger.error(tag, "onLoadChildren: Failed to load downloads: $e")
           mutableListOf()

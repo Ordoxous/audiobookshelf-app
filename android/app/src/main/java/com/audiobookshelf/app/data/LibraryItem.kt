@@ -8,6 +8,7 @@ import androidx.media.utils.MediaConstants
 import com.audiobookshelf.app.BuildConfig
 import com.audiobookshelf.app.R
 import com.audiobookshelf.app.device.DeviceManager
+import com.audiobookshelf.app.media.AutoProgressText
 import com.fasterxml.jackson.annotation.JsonIgnore
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 
@@ -98,7 +99,7 @@ class LibraryItem(
       }
 
       if (progress != null) {
-        if (progress.isFinished) {
+        if (AutoProgressText.isFinished(progress)) {
           extras.putInt(
             MediaConstants.DESCRIPTION_EXTRAS_KEY_COMPLETION_STATUS,
             MediaConstants.DESCRIPTION_EXTRAS_VALUE_COMPLETION_STATUS_FULLY_PLAYED
@@ -141,7 +142,7 @@ class LibraryItem(
     } else {
       id
     }
-    var subtitle = authorName
+    var subtitle = AutoProgressText.subtitle(ctx, authorName, progress)
     if (collapsedSeries != null) {
       subtitle = "${collapsedSeries!!.numBooks} books"
     }

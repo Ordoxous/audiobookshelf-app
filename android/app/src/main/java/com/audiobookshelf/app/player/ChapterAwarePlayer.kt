@@ -14,6 +14,15 @@ class ChapterAwarePlayer(
   private val service: PlayerNotificationService
 ) : ForwardingPlayer(player) {
 
+  /**
+   * While playback is suppressed (e.g. the car's AV off or a call takes audio focus) ExoPlayer keeps
+   * playWhenReady = true, and the connector would keep reporting PLAYING: Android Auto shows the pause
+   * icon and moves the progress bar although audio is paused (#721). Report paused instead; playback
+   * resumes by itself when focus returns.
+   */
+  override fun getPlayWhenReady(): Boolean =
+    super.getPlayWhenReady() && playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+
   override fun getCurrentPosition(): Long {
     val ch = service.getCurrentBookChapter() ?: return super.getCurrentPosition()
     val len = ch.endMs - ch.startMs

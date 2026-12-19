@@ -15,6 +15,7 @@ import androidx.media.utils.MediaConstants
 import com.audiobookshelf.app.BuildConfig
 import com.audiobookshelf.app.R
 import com.audiobookshelf.app.device.DeviceManager
+import com.audiobookshelf.app.media.AutoProgressText
 import com.fasterxml.jackson.annotation.JsonIgnore
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.audiobookshelf.app.player.PLAYMETHOD_LOCAL
@@ -111,7 +112,8 @@ class LocalLibraryItem(
     // Get current progress for local media
     val mediaProgressId = if (localEpisodeId.isNullOrEmpty()) id else "$id-$localEpisodeId"
     val mediaProgress = DeviceManager.dbManager.getLocalMediaProgress(mediaProgressId)
-    val currentTime = if (mediaProgress?.isFinished == true) 0.0 else mediaProgress?.currentTime ?: 0.0
+    // Finished downloads start again from the beginning, unless there is listening left (#2159)
+    val currentTime = if (mediaProgress?.isFinishedForPlayback == true) 0.0 else mediaProgress?.currentTime ?: 0.0
 
 
     val mediaMetadata = media.metadata
@@ -181,7 +183,7 @@ class LocalLibraryItem(
       MediaDescriptionCompat.STATUS_DOWNLOADED
     )
     if (progress != null) {
-      if (progress.isFinished) {
+      if (AutoProgressText.isFinished(progress)) {
         extras.putInt(
           MediaConstants.DESCRIPTION_EXTRAS_KEY_COMPLETION_STATUS,
           MediaConstants.DESCRIPTION_EXTRAS_VALUE_COMPLETION_STATUS_FULLY_PLAYED
@@ -213,7 +215,7 @@ class LocalLibraryItem(
       .setMediaId(id)
       .setTitle(title)
       .setIconUri(coverUri)
-      .setSubtitle(authorName)
+      .setSubtitle(AutoProgressText.subtitle(ctx, authorName, progress))
       .setExtras(extras)
 
     bitmap?.let {

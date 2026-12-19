@@ -99,6 +99,8 @@ dependencies {
   implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:$kotlin_coroutines_version"
 
   implementation "androidx.media:media:$androidx_media_version"
+  // Detects an Android Auto (projection) or Android Automotive connection
+  implementation "androidx.car.app:app:1.4.0"
 
   // Exo Player
   if (findProject(':exoplayer-library-core') != null) {

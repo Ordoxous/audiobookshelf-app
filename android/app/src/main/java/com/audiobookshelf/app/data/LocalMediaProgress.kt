@@ -25,6 +25,24 @@ class LocalMediaProgress(
   var libraryItemId:String?,
   var episodeId:String?
 ) : MediaProgressWrapper(isFinished, currentTime, progress) {
+  /**
+   * Marked finished but with real listening left. Older versions marked downloads finished at 99%,
+   * which on a long book is several minutes (#2159); server progress marked finished elsewhere also
+   * keeps its position. Treated as in progress, and playback resumes from currentTime.
+   */
+  @get:JsonIgnore
+  val hasListeningLeft get() = currentTime > 0 && duration > 0 &&
+    duration - currentTime > FINISHED_REMAINING_SECONDS && progress < 0.9999
+
+  /** Finished and at (or reset to) the end: playing it again starts from the beginning */
+  @get:JsonIgnore
+  val isFinishedForPlayback get() = isFinished && !hasListeningLeft
+
+  companion object {
+    // A download counts as finished once less than this is left
+    const val FINISHED_REMAINING_SECONDS = 10.0
+  }
+
   @get:JsonIgnore
   val progressPercent get() = if (progress.isNaN()) 0 else (progress * 100).roundToInt()
   @get:JsonIgnore
@@ -60,7 +78,12 @@ class LocalMediaProgress(
     currentTime = playbackSession.currentTime
     progress = playbackSession.progress
     lastUpdate = playbackSession.updatedAt
-    isFinished = playbackSession.progress >= 0.99
+    val totalDuration = playbackSession.getTotalDuration()
+    isFinished = if (totalDuration > 0) {
+      totalDuration - playbackSession.currentTime <= FINISHED_REMAINING_SECONDS
+    } else {
+      playbackSession.progress >= 0.99
+    }
     finishedAt = if (isFinished) lastUpdate else null
   }
 

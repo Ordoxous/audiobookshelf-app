@@ -2,6 +2,7 @@ package com.audiobookshelf.app.media
 
 import android.os.Bundle
 import android.provider.MediaStore
+import com.audiobookshelf.app.data.BookMetadata
 import com.audiobookshelf.app.data.LocalLibraryItem
 import com.audiobookshelf.app.data.LocalMediaProgress
 import com.audiobookshelf.app.data.Podcast
@@ -13,6 +14,24 @@ import com.audiobookshelf.app.device.DeviceManager
  * resuming the last item and voice search. None of this needs a server connection.
  */
 object LocalAutoMedia {
+  /** Series of a downloaded book with sequence (falls back to the expanded "Name #1" string) */
+  fun seriesOf(item: LocalLibraryItem): List<DownloadGrouping.SeriesEntry> {
+    val meta = item.media.metadata as? BookMetadata ?: return emptyList()
+    meta.series?.takeIf { it.isNotEmpty() }?.let { list ->
+      return list.map { DownloadGrouping.SeriesEntry(it.name, it.sequence) }
+    }
+    return DownloadGrouping.parseSeriesName(meta.seriesName)
+  }
+
+  fun authorsOf(item: LocalLibraryItem): List<String> {
+    val meta = item.media.metadata as? BookMetadata ?: return emptyList()
+    meta.authors?.map { it.name }?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }?.let { return it }
+    return meta.authorName?.split(", ")?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
+  }
+
+  fun isInProgress(item: LocalLibraryItem): Boolean =
+    DeviceManager.dbManager.getLocalMediaProgress(item.id)?.let { !it.isFinishedForPlayback && it.currentTime > 0.0 } == true
+
   /** A downloaded book, or a downloaded podcast episode */
   data class Target(val item: LocalLibraryItem, val episode: PodcastEpisode?) {
     val progressId get() = if (episode == null) item.id else "${item.id}-${episode.id}"
@@ -30,7 +49,7 @@ object LocalAutoMedia {
   fun getItemsInProgress(): List<InProgress> {
     val items = DeviceManager.dbManager.getLocalLibraryItems().associateBy { it.id }
     return DeviceManager.dbManager.getAllLocalMediaProgress().mapNotNull { progress ->
-      if (progress.isFinished || progress.currentTime <= 0.0) return@mapNotNull null
+      if (progress.isFinishedForPlayback || progress.currentTime <= 0.0) return@mapNotNull null
       val item = items[progress.localLibraryItemId] ?: return@mapNotNull null
       if (!isPlayable(item)) return@mapNotNull null
 
@@ -55,7 +74,7 @@ object LocalAutoMedia {
     fun group(item: LocalLibraryItem): Int {
       val p = progress[item.id] ?: return 1
       return when {
-        p.isFinished -> 2
+        p.isFinishedForPlayback -> 2
         p.currentTime > 0.0 -> 0
         else -> 1
       }
@@ -79,7 +98,7 @@ object LocalAutoMedia {
   }
 
   private fun isFinished(target: Target): Boolean =
-    DeviceManager.dbManager.getLocalMediaProgress(target.progressId)?.isFinished == true
+    DeviceManager.dbManager.getLocalMediaProgress(target.progressId)?.isFinishedForPlayback == true
 
   /**
    * The downloaded copy of the last played item, if there is one and it isn't finished.
@@ -117,21 +136,21 @@ object LocalAutoMedia {
         val episodes = (item.media as Podcast).episodes?.filter { it.audioTrack != null }.orEmpty()
         val episodeProgress = { ep: PodcastEpisode -> progress["${item.id}-${ep.id}"] }
         val episode = episodes
-          .filter { episodeProgress(it)?.let { p -> !p.isFinished && p.currentTime > 0 } == true }
+          .filter { episodeProgress(it)?.let { p -> !p.isFinishedForPlayback && p.currentTime > 0 } == true }
           .maxByOrNull { episodeProgress(it)?.lastUpdate ?: 0L }
-          ?: episodes.filter { episodeProgress(it)?.isFinished != true }.maxByOrNull { it.publishedAt ?: 0L }
+          ?: episodes.filter { episodeProgress(it)?.isFinishedForPlayback != true }.maxByOrNull { it.publishedAt ?: 0L }
           ?: return@forEach
         val p = episodeProgress(episode)
         candidates += MediaSearchMatcher.Candidate(
           Target(item, episode), item.title, item.authorName, null,
-          p?.lastUpdate ?: 0L, p?.let { !it.isFinished && it.currentTime > 0 } == true, false
+          p?.lastUpdate ?: 0L, p?.let { !it.isFinishedForPlayback && it.currentTime > 0 } == true, false
         )
       } else {
         val p = progress[item.id]
         val series = (item.media.metadata as? com.audiobookshelf.app.data.BookMetadata)?.seriesName
         candidates += MediaSearchMatcher.Candidate(
           Target(item, null), item.title, item.authorName, series,
-          p?.lastUpdate ?: 0L, p?.let { !it.isFinished && it.currentTime > 0 } == true, p?.isFinished == true
+          p?.lastUpdate ?: 0L, p?.let { !it.isFinishedForPlayback && it.currentTime > 0 } == true, p?.isFinishedForPlayback == true
         )
       }
     }
