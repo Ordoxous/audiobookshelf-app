@@ -35,7 +35,7 @@
 <script>
 import { Capacitor } from '@capacitor/core'
 import { Dialog } from '@capacitor/dialog'
-import { AbsFileSystem } from '@/plugins/capacitor'
+import { AbsDownloader, AbsFileSystem } from '@/plugins/capacitor'
 
 export default {
   asyncData({ params, query }) {
@@ -48,6 +48,7 @@ export default {
       localLibraryItems: [],
       folder: null,
       removingFolder: false,
+      importing: false,
       showDialog: false
     }
   },
@@ -64,6 +65,12 @@ export default {
     dialogItems() {
       if (this.isInternalStorage) return []
       const items = []
+      if (this.mediaType == 'book') {
+        items.push({
+          text: this.$strings.ButtonImportExistingDownloads,
+          value: 'import'
+        })
+      }
       items.push({
         text: this.$strings.ButtonRemove,
         value: 'remove'
@@ -91,8 +98,30 @@ export default {
       console.log('Dialog action', action)
       if (action == 'remove') {
         this.removeFolder()
+      } else if (action == 'import') {
+        this.importExistingDownloads()
       }
       this.showDialog = false
+    },
+    async importExistingDownloads() {
+      if (this.importing) return
+      this.importing = true
+      try {
+        const result = await AbsDownloader.importExistingDownloads({ localFolderId: this.folderId })
+        if (result?.error) {
+          this.$toast.error(result.error)
+          return
+        }
+        const unmatched = result.unmatched || []
+        let message = this.$getString('MessageImportExistingDownloadsResult', [result.queued || 0, result.alreadyImported || 0, unmatched.length])
+        if (unmatched.length) message += '\n\n' + unmatched.join('\n')
+        await Dialog.alert({ title: this.$strings.ButtonImportExistingDownloads, message })
+      } catch (error) {
+        console.error('Import existing downloads failed', error)
+        this.$toast.error(this.$strings.ToastImportExistingDownloadsFailed)
+      } finally {
+        this.importing = false
+      }
     },
     async removeFolder() {
       var deleteMessage = 'Are you sure you want to remove this folder? (does not delete anything in your file system)'

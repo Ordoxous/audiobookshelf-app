@@ -1,6 +1,8 @@
 package com.audiobookshelf.app.plugins
 
+import android.net.Uri
 import android.os.Environment
+import androidx.documentfile.provider.DocumentFile
 import com.audiobookshelf.app.MainActivity
 import com.audiobookshelf.app.data.*
 import com.audiobookshelf.app.device.DeviceManager
@@ -11,12 +13,19 @@ import com.audiobookshelf.app.managers.DownloadItemManager
 import com.audiobookshelf.app.services.DownloadServiceHost
 import com.fasterxml.jackson.core.json.JsonReadFeature
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import com.getcapacitor.JSArray
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.File
+import java.net.URLEncoder
+import kotlin.coroutines.resume
+import kotlin.coroutines.suspendCoroutine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 @CapacitorPlugin(name = "AbsDownloader")
 class AbsDownloader : Plugin() {
@@ -130,6 +139,122 @@ class AbsDownloader : Plugin() {
         }
       }
     }
+  }
+
+  /**
+   * Registers books that already exist in a device folder (e.g. downloaded by another install of
+   * the app) without downloading them again. Book downloads are stored as "<author>/<title>/", so
+   * each such subfolder is matched to a server item and queued as a normal download: the download
+   * manager reuses files already at the destination with the expected size, so only files that are
+   * missing or different get downloaded. Requires a server connection.
+   */
+  @PluginMethod
+  fun importExistingDownloads(call: PluginCall) {
+    val localFolderId = call.data.getString("localFolderId", "").toString()
+    val localFolder = DeviceManager.dbManager.getLocalFolder(localFolderId)
+    if (localFolder == null || localFolderId.startsWith("internal-")) {
+      call.resolve(JSObject().put("error", "Local folder not found"))
+      return
+    }
+    if (localFolder.mediaType != "book") {
+      call.resolve(JSObject().put("error", "Only book folders can be imported"))
+      return
+    }
+    if (DeviceManager.serverConnectionConfig == null) {
+      call.resolve(JSObject().put("error", "Not connected to a server"))
+      return
+    }
+
+    CoroutineScope(Dispatchers.IO).launch {
+      val result = JSObject()
+      try {
+        val root = DocumentFile.fromTreeUri(mainActivity, Uri.parse(localFolder.contentUrl))
+        if (root == null || !root.canRead()) {
+          call.resolve(JSObject().put("error", "Cannot read folder"))
+          return@launch
+        }
+
+        // "<author>/<title>" folders that contain at least one file
+        val candidates = mutableListOf<Pair<String, String>>()
+        root.listFiles().filter { it.isDirectory && !it.name.isNullOrEmpty() }.forEach { authorDir ->
+          authorDir.listFiles().filter { it.isDirectory && !it.name.isNullOrEmpty() }.forEach { titleDir ->
+            if (titleDir.listFiles().any { it.isFile }) candidates += authorDir.name!! to titleDir.name!!
+          }
+        }
+        AbsLogger.info(tag, "importExistingDownloads: Found ${candidates.size} candidate folders in ${localFolder.name}")
+
+        val bookLibraries = suspendCoroutine { cont -> apiHandler.getLibraries { cont.resume(it) } }
+          .filter { it.mediaType == "book" }
+
+        var queued = 0
+        var alreadyImported = 0
+        val unmatched = JSArray()
+        val failed = JSArray()
+
+        for ((authorFolder, titleFolder) in candidates) {
+          val match = findServerItemForFolder(bookLibraries, authorFolder, titleFolder)
+          if (match == null) {
+            unmatched.put("$authorFolder/$titleFolder")
+            continue
+          }
+          if (DeviceManager.dbManager.getLocalLibraryItemByLId(match.id) != null) {
+            alreadyImported++
+            continue
+          }
+          val fullItem = suspendCoroutine { cont -> apiHandler.getLibraryItemWithProgress(match.id, null) { cont.resume(it) } }
+          if (fullItem == null) {
+            failed.put("$authorFolder/$titleFolder")
+            continue
+          }
+          val error = suspendCoroutine { cont -> startLibraryItemDownload(fullItem, localFolder, null) { cont.resume(it) } }
+          if (error == null) {
+            queued++
+            AbsLogger.info(tag, "importExistingDownloads: Queued \"$authorFolder/$titleFolder\" as ${fullItem.id}")
+          } else {
+            failed.put("$authorFolder/$titleFolder")
+            AbsLogger.error(tag, "importExistingDownloads: Failed to queue \"$authorFolder/$titleFolder\": $error")
+          }
+        }
+
+        result.put("queued", queued)
+        result.put("alreadyImported", alreadyImported)
+        result.put("unmatched", unmatched)
+        result.put("failed", failed)
+        call.resolve(result)
+      } catch (e: Exception) {
+        AbsLogger.error(tag, "importExistingDownloads: $e")
+        call.resolve(JSObject().put("error", e.message ?: "Import failed"))
+      }
+    }
+  }
+
+  /**
+   * Finds the server book whose download folder would be "<authorFolder>/<titleFolder>", using the
+   * same filesystem cleaning as downloads. Falls back to a unique title-only match (author names
+   * can be formatted differently between server versions).
+   */
+  private suspend fun findServerItemForFolder(libraries: List<Library>, authorFolder: String, titleFolder: String): LibraryItem? {
+    val queries = listOf(
+      titleFolder.substringBefore(" - ").trim(), // ":" in titles becomes " - " in folder names
+      titleFolder.split(" ").take(3).joinToString(" ")
+    ).filter { it.length >= 2 }.distinct()
+
+    for (query in queries) {
+      val results = mutableListOf<LibraryItem>()
+      for (library in libraries) {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val searchResult = suspendCoroutine { cont -> apiHandler.getSearchResults(library.id, encoded) { cont.resume(it) } }
+        searchResult?.book?.forEach { results += it.libraryItem }
+      }
+      val sameTitle = results.filter {
+        cleanStringForFileSystem(it.media.metadata.title).trim().equals(titleFolder.trim(), ignoreCase = true)
+      }.distinctBy { it.id }
+      sameTitle.find {
+        cleanStringForFileSystem(it.media.metadata.getAuthorDisplayName()).trim().equals(authorFolder.trim(), ignoreCase = true)
+      }?.let { return it }
+      if (sameTitle.size == 1) return sameTitle.first()
+    }
+    return null
   }
 
   private fun resolveDownloadCall(call: PluginCall, error: String?) {
