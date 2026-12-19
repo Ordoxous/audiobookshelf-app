@@ -897,6 +897,21 @@ class MediaManager(private var apiHandler: ApiHandler, var ctx: Context) {
    * Handles search requests.
    * Searches from books, series and authors
    */
+  /** Books on the server matching a voice query (title/author matches plus books of matching series) */
+  suspend fun searchServerBooks(queryString: String): List<LibraryItem> {
+    if (queryString.isBlank()) return emptyList()
+    val encoded = java.net.URLEncoder.encode(queryString, "UTF-8")
+    val found = linkedMapOf<String, LibraryItem>()
+    serverLibraries.filter { it.mediaType == "book" }.forEach { library ->
+      val result = suspendCoroutine<LibraryItemSearchResultType?> { cont ->
+        apiHandler.getSearchResults(library.id, encoded) { cont.resume(it) }
+      } ?: return@forEach
+      result.book?.forEach { found.putIfAbsent(it.libraryItem.id, it.libraryItem) }
+      result.series?.forEach { s -> s.books?.forEach { found.putIfAbsent(it.id, it) } }
+    }
+    return found.values.filter { it.checkHasTracks() }
+  }
+
   suspend fun doSearch(libraryId: String, queryString: String) : Map<String, List<MediaBrowserCompat.MediaItem>> {
     return suspendCoroutine {
       apiHandler.getSearchResults(libraryId, queryString) { searchResult ->

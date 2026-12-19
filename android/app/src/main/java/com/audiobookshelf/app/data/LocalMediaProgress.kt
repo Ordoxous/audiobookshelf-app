@@ -23,15 +23,19 @@ class LocalMediaProgress(
   var serverAddress:String?,
   var serverUserId:String?,
   var libraryItemId:String?,
-  var episodeId:String?
+  var episodeId:String?,
+  // Where the last update (position and finished flag) came from: true = this device's playback,
+  // false = the server or a manual "mark as finished", null = unknown (saved by older versions)
+  var updatedByDevice:Boolean? = null
 ) : MediaProgressWrapper(isFinished, currentTime, progress) {
   /**
-   * Marked finished but with real listening left. Older versions marked downloads finished at 99%,
-   * which on a long book is several minutes (#2159); server progress marked finished elsewhere also
-   * keeps its position. Treated as in progress, and playback resumes from currentTime.
+   * Marked finished by this device (or an older version) with real listening left: older versions
+   * marked downloads finished at 99%, which on a long book is several minutes (#2159). Treated as in
+   * progress, and playback resumes from currentTime. Finished flags from the server or a manual
+   * "mark as finished" are respected.
    */
   @get:JsonIgnore
-  val hasListeningLeft get() = currentTime > 0 && duration > 0 &&
+  val hasListeningLeft get() = updatedByDevice != false && currentTime > 0 && duration > 0 &&
     duration - currentTime > FINISHED_REMAINING_SECONDS && progress < 0.9999
 
   /** Finished and at (or reset to) the end: playing it again starts from the beginning */
@@ -60,6 +64,7 @@ class LocalMediaProgress(
 
   @JsonIgnore
   fun updateIsFinished(finished:Boolean) {
+    updatedByDevice = false
     if (isFinished != finished) { // If finished changed then set progress
       progress = if (finished) 1.0 else 0.0
     }
@@ -75,6 +80,7 @@ class LocalMediaProgress(
 
   @JsonIgnore
   fun updateFromPlaybackSession(playbackSession:PlaybackSession) {
+    updatedByDevice = true
     currentTime = playbackSession.currentTime
     progress = playbackSession.progress
     lastUpdate = playbackSession.updatedAt
@@ -96,6 +102,7 @@ class LocalMediaProgress(
 
   @JsonIgnore
   fun updateFromServerMediaProgress(serverMediaProgress:MediaProgress) {
+    updatedByDevice = false
     isFinished = serverMediaProgress.isFinished
     progress = serverMediaProgress.progress
     currentTime = serverMediaProgress.currentTime

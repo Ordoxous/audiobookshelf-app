@@ -34,9 +34,12 @@ import com.audiobookshelf.app.data.DeviceInfo
 import com.audiobookshelf.app.device.DeviceManager
 import com.audiobookshelf.app.managers.DbManager
 import com.audiobookshelf.app.managers.SleepTimerManager
+import com.audiobookshelf.app.media.AutoProgressText
 import com.audiobookshelf.app.media.DownloadGrouping
 import com.audiobookshelf.app.media.LocalAutoMedia
+import com.audiobookshelf.app.media.LocalProgressSync
 import com.audiobookshelf.app.media.MediaManager
+import com.audiobookshelf.app.media.MediaSearchMatcher
 import com.audiobookshelf.app.media.MediaProgressSyncer
 import com.audiobookshelf.app.media.getUriToAbsIconDrawable
 import com.audiobookshelf.app.media.getUriToDrawable
@@ -67,6 +70,7 @@ import androidx.car.app.connection.CarConnection
 import androidx.lifecycle.Observer
 import kotlin.math.abs
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 
 const val SLEEP_TIMER_WAKE_UP_EXPIRATION = 120000L // 2m
 const val PLAYER_CAST = "cast-player"
@@ -107,7 +111,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   private lateinit var ctx: Context
   private lateinit var mediaSessionConnector: MediaSessionConnector
   private lateinit var playerNotificationManager: PlayerNotificationManager
-  lateinit var mediaSession: MediaSessionCompat
+  lateinit var mediaSession: AutoMediaSession
   private var remoteVolumeProvider: VolumeProviderCompat? = null
   private lateinit var transportControls: MediaControllerCompat.TransportControls
 
@@ -280,9 +284,15 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
             }
 
     mediaSession =
-            MediaSessionCompat(this, tag).apply {
+            AutoMediaSession(this, tag).apply {
               setSessionActivity(sessionActivityPendingIntent)
               isActive = true
+              // Keep the previous/next slots for skip buttons even when a book has no chapters, so
+              // the jump and speed buttons don't move between books
+              setExtras(Bundle().apply {
+                putBoolean(MediaConstants.SESSION_EXTRAS_KEY_SLOT_RESERVATION_SKIP_TO_PREV, true)
+                putBoolean(MediaConstants.SESSION_EXTRAS_KEY_SLOT_RESERVATION_SKIP_TO_NEXT, true)
+              })
             }
 
     val mediaController = MediaControllerCompat(ctx, mediaSession.sessionToken)
@@ -450,6 +460,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
               mediaSessionConnector.invalidateMediaSessionMetadata()
             }
     mediaSessionConnector.invalidateMediaSessionMetadata()
+    mediaSession.playingMediaId = browseMediaId(playbackSession)
     mediaSessionConnector.setCustomErrorMessage(null) // Clear a previous "no search match" error
     publishQueue()
     preparedStartMs = playbackSession.currentTimeMs
@@ -622,7 +633,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   fun handlePlaybackEnded() {
     Log.d(tag, "handlePlaybackEnded")
-    if (isAndroidAuto && currentPlaybackSession?.isPodcastEpisode == true) {
+    if (isCarConnected && currentPlaybackSession?.isPodcastEpisode == true) {
       Log.d(tag, "Podcast playback ended on android auto")
       val libraryItem = currentPlaybackSession?.libraryItem ?: return
 
@@ -1164,13 +1175,35 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   private var isResumingLastSession = false
   private var resumePlayWhenReady = false
 
+  /** The media ID this item has in browse lists (downloads use their local ID) */
+  private fun browseMediaId(session: PlaybackSession): String? =
+    if (session.isLocal) session.localEpisodeId?.ifEmpty { null } ?: session.localLibraryItemId
+    else session.episodeId?.ifEmpty { null } ?: session.libraryItemId
+
   private fun startLocalTarget(target: LocalAutoMedia.Target, playWhenReady: Boolean, isResume: Boolean = false) {
     val session = target.item.getPlaybackSession(target.episode, getDeviceInfo())
     preparePlayer(session, playWhenReady, mediaManager.getSavedPlaybackRate())
     if (isResume) {
-      DeviceManager.dbManager.getLocalMediaProgress(target.progressId)?.let { armResumeRewind(it.lastUpdate) }
+      DeviceManager.dbManager.getLocalMediaProgress(target.progressId)?.let { progress ->
+        // Rewind from when playback was paused on this phone. If the progress last came from the
+        // server (another device), its time is when listening stopped there.
+        val pausedHere = getRememberedPause(target.progressId)
+        val anchor = if (progress.updatedByDevice == false || pausedHere == null) progress.lastUpdate else pausedHere
+        armResumeRewind(anchor)
+      }
     }
   }
+
+  private val pausePrefs by lazy { getSharedPreferences("abs_auto_resume", Context.MODE_PRIVATE) }
+
+  /** Persists the pause time (auto-rewind's in-memory pause time is lost when the service stops) */
+  fun rememberPause(time: Long) {
+    val id = currentPlaybackSession?.let { if (it.isLocal) it.localMediaProgressId else it.mediaItemId } ?: return
+    pausePrefs.edit().putString("itemId", id).putLong("pausedAt", time).apply()
+  }
+
+  private fun getRememberedPause(progressId: String): Long? =
+    if (pausePrefs.getString("itemId", null) == progressId) pausePrefs.getLong("pausedAt", 0L).takeIf { it > 0L } else null
 
   /**
    * Auto-rewind normally uses the in-memory pause time, which is lost when the service stops (e.g. the
@@ -1202,22 +1235,14 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     lastLocalProgressSyncAt = System.currentTimeMillis()
     AbsLogger.info(tag, "syncLocalProgressWithServer: Syncing local progress with ${DeviceManager.serverConnectionConfigName}")
 
-    apiHandler.syncLocalMediaProgressForUser {
-      mainHandler.post { applySyncedProgressToPreparedSession() }
-
-      val savedSessions = DeviceManager.dbManager.getPlaybackSessions()
-              .filter { it.serverConnectionConfigId == DeviceManager.serverConnectionConfigId }
-      if (savedSessions.isEmpty()) {
-        isSyncingLocalProgress.set(false)
-        return@syncLocalMediaProgressForUser
-      }
-      apiHandler.sendSyncLocalSessions(savedSessions) { success, errorMsg ->
-        if (success) {
-          AbsLogger.info(tag, "syncLocalProgressWithServer: Sent ${savedSessions.size} saved local sessions")
-          savedSessions.forEach { DeviceManager.dbManager.removePlaybackSession(it.id) }
-        } else {
-          AbsLogger.error(tag, "syncLocalProgressWithServer: Failed to send local sessions ($errorMsg)")
-        }
+    browseScope.launch {
+      try {
+        val sent = LocalProgressSync.sync(apiHandler)
+        mainHandler.post { applySyncedProgressToPreparedSession() }
+        if (!sent) LocalProgressSync.schedule(ctx) // retry in the background
+      } catch (e: Exception) {
+        AbsLogger.error(tag, "syncLocalProgressWithServer: $e")
+      } finally {
         isSyncingLocalProgress.set(false)
       }
     }
@@ -1335,27 +1360,65 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       return
     }
 
-    val localMatch = LocalAutoMedia.findBestMatch(query, extras)
-    if (localMatch != null) {
-      AbsLogger.info(tag, "playFromSearch: \"$query\" matched download ${localMatch.item.title}")
-      startLocalTarget(localMatch, playWhenReady)
+    val parsed = LocalAutoMedia.parse(query, extras)
+    val localBest = LocalAutoMedia.rank(parsed).firstOrNull()
+
+    // Offline (no server libraries loaded) or a near-certain download match: no need to ask the server
+    if (mediaManager.serverLibraries.isEmpty() || (localBest != null && localBest.score >= 0.95)) {
+      if (localBest != null) playSearchLocal(query, localBest.candidate.value, playWhenReady) else showSearchNoMatch(query)
       return
     }
 
-    val serverItem = mediaManager.getFromSearch(query)
-    if (serverItem != null) {
-      mediaManager.play(serverItem, null, getPlayItemRequestPayload(false)) {
-        if (it == null) {
-          Log.e(tag, "playFromSearch: Failed to play library item")
-        } else {
-          Handler(Looper.getMainLooper()).post {
-            preparePlayer(it, playWhenReady, mediaManager.getSavedPlaybackRate())
+    // Online: score server results alongside downloads, so an exact server title beats a weak
+    // download match ("dresden files book 2" with only book 1 downloaded). Ties go to the download.
+    browseScope.launch {
+      val serverBest = try {
+        withTimeoutOrNull(6000L) {
+          val serverQuery = listOfNotNull(parsed.title.ifEmpty { null }, parsed.author).joinToString(" ")
+          val candidates = mediaManager.searchServerBooks(serverQuery).map { item ->
+            val bookMeta = item.media.metadata as? BookMetadata
+            val series = bookMeta?.series?.firstOrNull()
+            MediaSearchMatcher.Candidate(item, item.title, item.authorName, series?.name ?: bookMeta?.seriesName,
+                    sequence = series?.sequence)
           }
+          MediaSearchMatcher.rank(candidates, parsed).firstOrNull()
+        }
+      } catch (e: Exception) {
+        AbsLogger.error(tag, "playFromSearch: Server search failed: $e")
+        null
+      }
+      mainHandler.post {
+        val useServer = serverBest != null && (localBest == null || serverBest.score > localBest.score + 0.05)
+        when {
+          useServer -> {
+            val item = serverBest!!.candidate.value
+            val local = LocalAutoMedia.targetForServerItem(item.id)
+            if (local != null) {
+              playSearchLocal(query, local, playWhenReady)
+            } else {
+              AbsLogger.info(tag, "playFromSearch: \"$query\" matched server item ${item.title} (score ${serverBest.score})")
+              mediaManager.play(item, null, getPlayItemRequestPayload(false)) {
+                if (it == null) {
+                  Log.e(tag, "playFromSearch: Failed to play library item")
+                } else {
+                  mainHandler.post { preparePlayer(it, playWhenReady, mediaManager.getSavedPlaybackRate()) }
+                }
+              }
+            }
+          }
+          localBest != null -> playSearchLocal(query, localBest.candidate.value, playWhenReady)
+          else -> showSearchNoMatch(query)
         }
       }
-      return
     }
+  }
 
+  private fun playSearchLocal(query: String?, target: LocalAutoMedia.Target, playWhenReady: Boolean) {
+    AbsLogger.info(tag, "playFromSearch: \"$query\" matched download ${target.item.title}")
+    startLocalTarget(target, playWhenReady)
+  }
+
+  private fun showSearchNoMatch(query: String?) {
     Log.w(tag, "playFromSearch: No match for \"$query\"")
     mainHandler.removeCallbacks(clearSearchErrorRunnable)
     mediaSessionConnector.setCustomErrorMessage(
@@ -1368,6 +1431,28 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       mainHandler.postDelayed(clearSearchErrorRunnable, SEARCH_ERROR_DISPLAY_MS)
     }
   }
+
+  /**
+   * Whether to load the last book when Android Auto connects. Not when another app is already
+   * playing (e.g. a music app that resumed on connect), and not when nothing was listened to here
+   * recently, so a driver who uses another app isn't handed an Audiobookshelf card and notification.
+   */
+  private fun shouldPrepareOnConnect(): Boolean {
+    val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    if (audioManager?.isMusicActive == true) {
+      AbsLogger.info(tag, "shouldPrepareOnConnect: Other audio is playing, not preparing")
+      return false
+    }
+    val lastSessionAt = DeviceManager.deviceData.lastPlaybackSession?.updatedAt ?: 0L
+    val lastLocalAt = DeviceManager.dbManager.getAllLocalMediaProgress().maxOfOrNull { it.lastUpdate } ?: 0L
+    val lastListened = maxOf(lastSessionAt, lastLocalAt)
+    if (System.currentTimeMillis() - lastListened > PREPARE_ON_CONNECT_MAX_AGE_MS) {
+      AbsLogger.info(tag, "shouldPrepareOnConnect: Nothing listened to in the last 7 days, not preparing")
+      return false
+    }
+    return true
+  }
+  private val PREPARE_ON_CONNECT_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
 
   private val clearSearchErrorRunnable = Runnable { mediaSessionConnector.setCustomErrorMessage(null) }
   private val SEARCH_ERROR_DISPLAY_MS = 4000L
@@ -1434,6 +1519,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     currentPlaybackSession = null
     mediaSession.setQueue(null)
+    mediaSession.playingMediaId = null
     mediaProgressSyncer.reset()
     clientEventEmitter?.onPlaybackClosed()
 
@@ -1553,6 +1639,14 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
           clientUid: Int,
           rootHints: Bundle?
   ): BrowserRoot? {
+    // Android's media resumption (System UI media controls after a restart, some head units) asks for
+    // just the most recent item. Answer it from local data without loading the player.
+    if (rootHints?.getBoolean(BrowserRoot.EXTRA_RECENT) == true &&
+            (clientPackageName == SYSTEM_UI_PKG_NAME || isValid(clientPackageName, clientUid))) {
+      AbsLogger.info(tag, "onGetRoot: Recent (media resumption) root for $clientPackageName")
+      return BrowserRoot(RECENT_RESUME_ROOT, Bundle().apply { putBoolean(BrowserRoot.EXTRA_RECENT, true) })
+    }
+
     // Verify that the specified package is allowed to access your content
     return if (!isValid(clientPackageName, clientUid)) {
       // No further calls will be made to other media browsing methods.
@@ -1560,6 +1654,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     } else {
       AbsLogger.info(tag, "onGetRoot: clientPackageName: $clientPackageName, clientUid: $clientUid")
       isStarted = true
+      applyRootHints(rootHints)
 
       // Reset cache if no longer connected to server or server changed
       if (mediaManager.checkResetServerItems()) {
@@ -1571,10 +1666,11 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
       // Android Auto only enables the media card's play button once the session has something
       // loaded, and it doesn't call onPrepare by itself. Load the last book paused so that
-      // play on the card or steering wheel resumes it.
+      // play on the card or steering wheel resumes it, but only when we're likely the app the
+      // driver will use (see shouldPrepareOnConnect).
       if (clientPackageName == ANDROID_AUTO_PKG_NAME && currentPlaybackSession == null) {
         mainHandler.post {
-          if (currentPlaybackSession == null) {
+          if (currentPlaybackSession == null && shouldPrepareOnConnect()) {
             AbsLogger.info(tag, "onGetRoot: Android Auto connected, preparing last session")
             prepareLastSession(false)
           }
@@ -1596,6 +1692,41 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     }
   }
 
+  private val SYSTEM_UI_PKG_NAME = "com.android.systemui"
+  private val RECENT_RESUME_ROOT = "__RECENT_RESUME__"
+
+  // Root tabs the head unit can show (Android Auto allows 4, some cars fewer)
+  @Volatile private var rootChildrenLimit = Int.MAX_VALUE
+
+  /** Head unit limits: number of root tabs and the size it draws media art at */
+  private fun applyRootHints(rootHints: Bundle?) {
+    if (rootHints == null) return
+    AbsLogger.info(tag, "onGetRoot: root hints ${rootHints.keySet().joinToString { "$it=${rootHints.get(it)}" }}")
+    rootHints.getInt(MediaConstants.BROWSER_ROOT_HINTS_KEY_ROOT_CHILDREN_LIMIT, 0).takeIf { it > 0 }?.let { rootChildrenLimit = it }
+    // Android Auto sends its own icon size instead of the standard media art size hint
+    val artSize = rootHints.getInt(MediaConstants.BROWSER_ROOT_HINTS_KEY_MEDIA_ART_SIZE_PIXELS, 0).takeIf { it > 0 }
+            ?: rootHints.getInt("com.google.android.gms.car.media.BrowserIconSize", 0).takeIf { it > 0 }
+    artSize?.let { LocalLibraryItem.browseCoverMaxPx = it.coerceIn(256, 1024) }
+  }
+
+  /** Root tabs within the head unit's limit; drops the server-only tabs first (Recent, then Libraries) */
+  private fun limitRootItems(items: List<MediaBrowserCompat.MediaItem>): MutableList<MediaBrowserCompat.MediaItem> {
+    if (items.size <= rootChildrenLimit) return items.toMutableList()
+    val priority = listOf(CONTINUE_ROOT, DOWNLOADS_ROOT, LIBRARIES_ROOT, RECENTLY_ROOT)
+    val keep = items.sortedBy { priority.indexOf(it.mediaId).let { i -> if (i < 0) priority.size else i } }
+            .take(rootChildrenLimit).toSet()
+    return items.filter { it in keep }.toMutableList()
+  }
+
+  /** Media resumption: the item that resuming would play, as a single playable item */
+  private fun buildRecentResumeItems(): MutableList<MediaBrowserCompat.MediaItem> {
+    val target = LocalAutoMedia.getResumeTarget() ?: return mutableListOf()
+    val progress = DeviceManager.dbManager.getLocalMediaProgress(target.progressId)
+    val description = target.episode?.getMediaDescription(target.item, progress, ctx)
+            ?: target.item.getMediaDescription(progress, ctx)
+    return mutableListOf(MediaBrowserCompat.MediaItem(description, MediaBrowserCompat.MediaItem.FLAG_PLAYABLE))
+  }
+
   private val browseScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
   private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -1607,7 +1738,8 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     val items: MutableList<MediaBrowserCompat.MediaItem> = mutableListOf()
     val sortedBooks = LocalAutoMedia.sortBooks(localBooks)
 
-    if (sortedBooks.size <= deviceSettings.androidAutoBrowseLimitForGrouping) {
+    // Group past 15 books (or the alphabetical drawdown limit, if set lower)
+    if (sortedBooks.size <= minOf(deviceSettings.androidAutoBrowseLimitForGrouping, DOWNLOADS_GROUPING_THRESHOLD)) {
       sortedBooks.forEach { items += playableDownload(it) }
     } else {
       // Many downloads: books in progress, then folders to browse by series, author or A–Z
@@ -1631,6 +1763,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     return items
   }
 
+  private val DOWNLOADS_GROUPING_THRESHOLD = 15
   private val DOWNLOADS_SERIES_ROOT = "__DOWNLOADS__SERIES"
   private val DOWNLOADS_AUTHORS_ROOT = "__DOWNLOADS__AUTHORS"
   private val DOWNLOADS_ALL_ROOT = "__DOWNLOADS__ALL"
@@ -1748,8 +1881,17 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
           result: Result<MutableList<MediaBrowserCompat.MediaItem>>
   ) {
     AbsLogger.info(tag, "onLoadChildren: parentMediaId: $parentMediaId (${DeviceManager.serverConnectionConfigString})")
+    AutoProgressText.playbackRate = mediaManager.getSavedPlaybackRate() // "time left" in lists
 
     result.detach()
+
+    if (parentMediaId == RECENT_RESUME_ROOT) {
+      browseScope.launch {
+        val items = try { buildRecentResumeItems() } catch (e: Exception) { mutableListOf() }
+        mainHandler.post { result.sendResult(items) }
+      }
+      return
+    }
 
     // Prevent crashing if app is restarted while browsing.
     // Downloads and Continue can be built from local data, so they don't need the server load.
@@ -1799,7 +1941,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
                 browseTree[parentMediaId]?.map { item ->
                   MediaBrowserCompat.MediaItem(item.description, MediaBrowserCompat.MediaItem.FLAG_BROWSABLE)
                 }
-        result.sendResult(localChildren as MutableList<MediaBrowserCompat.MediaItem>?)
+        result.sendResult(localChildren?.let { limitRootItems(it) })
 
         AbsLogger.info(tag, "onLoadChildren: Sent local root, loading Android Auto server items")
         mediaManager.loadAndroidAutoItems {
@@ -1843,7 +1985,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
                 }
 
         AbsLogger.info(tag, "onLoadChildren: Android auto data loaded")
-        result.sendResult(children as MutableList<MediaBrowserCompat.MediaItem>?)
+        result.sendResult(children?.let { limitRootItems(it) })
       }
     } else if (parentMediaId == LIBRARIES_ROOT || parentMediaId == RECENTLY_ROOT)
     {

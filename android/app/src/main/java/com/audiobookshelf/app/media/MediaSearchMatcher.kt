@@ -19,10 +19,34 @@ object MediaSearchMatcher {
     /** Last time this item was played (ms), 0 if never */
     val lastPlayed: Long = 0L,
     val inProgress: Boolean = false,
-    val finished: Boolean = false
+    val finished: Boolean = false,
+    /** Number in its series ("2", "2.5"), when known */
+    val sequence: String? = null
   )
 
-  data class ParsedQuery(val title: String, val author: String?)
+  /** [sequence]: book number asked for ("dresden files book 2") */
+  data class ParsedQuery(val title: String, val author: String?, val sequence: String? = null)
+
+  private val NUMBER_WORDS = listOf("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty")
+  private val SEQUENCE_SUFFIX = " (?:book|part|volume|vol|number|no) (\\d+(?: \\d+)?|[a-z]+)$".toRegex()
+
+  private fun numberValue(word: String): String? =
+    word.replace(' ', '.').toDoubleOrNull()?.let { if (it % 1.0 == 0.0) it.toInt().toString() else it.toString() }
+      ?: NUMBER_WORDS.indexOf(word).takeIf { it >= 0 }?.toString()
+
+  /** Splits a trailing "book 2" / "part two" off a normalized title */
+  fun splitSequence(title: String): Pair<String, String?> {
+    val m = SEQUENCE_SUFFIX.find(title) ?: return title to null
+    val number = numberValue(m.groupValues[1]) ?: return title to null
+    val rest = title.substring(0, m.range.first).trim()
+    return if (rest.isEmpty()) title to null else rest to number
+  }
+
+  private fun sameSequence(a: String, b: String): Boolean {
+    val x = a.toDoubleOrNull(); val y = b.toDoubleOrNull()
+    return if (x != null && y != null) x == y else a == b
+  }
 
   data class Match<T>(val candidate: Candidate<T>, val score: Double)
 
@@ -76,7 +100,8 @@ object MediaSearchMatcher {
     val normAuthorHint = normalize(authorHint)
     if (normTitleHint.isNotEmpty()) title = normTitleHint
     if (normAuthorHint.isNotEmpty()) author = normAuthorHint
-    return ParsedQuery(title, author?.ifEmpty { null })
+    val (titleWithoutSequence, sequence) = splitSequence(title)
+    return ParsedQuery(titleWithoutSequence, author?.ifEmpty { null }, sequence)
   }
 
   /** Similarity in 0..1 between a query and a field (title, series, author) */
@@ -125,7 +150,7 @@ object MediaSearchMatcher {
     val titleScore = similarity(query.title, title)
     val seriesScore = similarity(query.title, series) * 0.75
 
-    return if (query.author != null) {
+    val base = if (query.author != null) {
       val authorScore = similarity(query.author, author)
       val base = maxOf(titleScore, seriesScore)
       if (authorScore >= 0.6) minOf(1.0, base + 0.1) else base - 0.2
@@ -133,6 +158,15 @@ object MediaSearchMatcher {
       // A query may also be just an author name ("play brandon sanderson")
       val authorOnly = similarity(query.title, author) * 0.7
       maxOf(titleScore, seriesScore, authorOnly)
+    }
+    if (query.sequence == null) return base
+
+    // "book 2": the right number in the series wins, other numbers drop out
+    val candidateSequence = candidate.sequence?.trim()?.ifEmpty { null } ?: splitSequence(title).second
+    return when {
+      candidateSequence == null -> base * 0.8
+      sameSequence(candidateSequence, query.sequence) -> minOf(1.0, base + 0.15)
+      else -> base * 0.4
     }
   }
 

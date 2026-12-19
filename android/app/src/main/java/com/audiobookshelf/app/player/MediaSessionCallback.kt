@@ -75,7 +75,10 @@ class MediaSessionCallback(var playerNotificationService:PlayerNotificationServi
   }
 
   override fun onSeekTo(pos: Long) {
-    // With chapters, Android Auto reports/sends positions relative to the current chapter
+    // With chapters, Android Auto reports/sends positions relative to the current chapter. Offsets
+    // below 0 or past the chapter end are not clamped, so a voice "rewind 1 minute" near the start
+    // of a chapter goes back into the previous one (seekPlayer clamps to the book)
+    Log.d(tag, "ON SEEK TO $pos (chapter-relative)")
     val chapter = playerNotificationService.getCurrentBookChapter()
     if (chapter != null) {
       playerNotificationService.seekPlayer(chapter.startMs + pos)

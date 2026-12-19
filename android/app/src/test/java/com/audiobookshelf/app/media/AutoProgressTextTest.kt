@@ -8,10 +8,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AutoProgressTextTest {
-  private fun progress(currentTime: Double, duration: Double, isFinished: Boolean) = LocalMediaProgress(
+  private fun progress(currentTime: Double, duration: Double, isFinished: Boolean, updatedByDevice: Boolean? = null) = LocalMediaProgress(
     "id", "li", null, duration, if (duration > 0) currentTime / duration else 0.0, currentTime, isFinished,
-    null, null, 0L, 0L, null, null, null, null, null, null
+    null, null, 0L, 0L, null, null, null, null, null, null, updatedByDevice
   )
+
+  @Test fun finishedOnServerOrManuallyIsRespected() {
+    val p = progress(1800.0, 71141.5, isFinished = true, updatedByDevice = false)
+    assertFalse(p.hasListeningLeft)
+    assertTrue(p.isFinishedForPlayback)
+  }
 
   @Test fun hoursAndMinutesRoundUp() {
     assertEquals(Pair(3, 12), AutoProgressText.hoursMinutes(3 * 3600.0 + 11 * 60 + 5))

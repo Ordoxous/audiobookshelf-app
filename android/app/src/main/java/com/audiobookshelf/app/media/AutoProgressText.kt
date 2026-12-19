@@ -9,6 +9,9 @@ import kotlin.math.ceil
 
 /** Progress details for Android Auto browse lists */
 object AutoProgressText {
+  /** Playback speed the time left is shown at (set by the player service when building lists) */
+  @Volatile var playbackRate: Float = 1f
+
   /** Finished, accounting for downloads wrongly marked finished with listening left (#2159) */
   fun isFinished(progress: MediaProgressWrapper): Boolean =
     if (progress is LocalMediaProgress) progress.isFinishedForPlayback else progress.isFinished
@@ -37,9 +40,9 @@ object AutoProgressText {
     else ctx.getString(R.string.auto_time_left_minutes, m)
   }
 
-  /** "Author • 3h 12m left" for items in progress, otherwise just the author */
+  /** "Author • 3h 12m left" (at the current playback speed) for items in progress, otherwise the author */
   fun subtitle(ctx: Context, author: String?, progress: MediaProgressWrapper?): String? {
-    val left = secondsLeft(progress) ?: return author
+    val left = (secondsLeft(progress) ?: return author) / playbackRate.coerceIn(0.25f, 10f)
     val leftText = formatLeft(ctx, left)
     return if (author.isNullOrBlank()) leftText else "$author • $leftText"
   }

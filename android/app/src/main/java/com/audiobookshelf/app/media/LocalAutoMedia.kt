@@ -147,25 +147,30 @@ object LocalAutoMedia {
         )
       } else {
         val p = progress[item.id]
-        val series = (item.media.metadata as? com.audiobookshelf.app.data.BookMetadata)?.seriesName
+        val series = seriesOf(item).firstOrNull()
         candidates += MediaSearchMatcher.Candidate(
-          Target(item, null), item.title, item.authorName, series,
-          p?.lastUpdate ?: 0L, p?.let { !it.isFinishedForPlayback && it.currentTime > 0 } == true, p?.isFinishedForPlayback == true
+          Target(item, null), item.title, item.authorName, series?.name,
+          p?.lastUpdate ?: 0L, p?.let { !it.isFinishedForPlayback && it.currentTime > 0 } == true, p?.isFinishedForPlayback == true,
+          series?.sequence
         )
       }
     }
     return candidates
   }
 
-  private fun parse(query: String?, extras: Bundle?) = MediaSearchMatcher.parseQuery(
+  fun parse(query: String?, extras: Bundle?) = MediaSearchMatcher.parseQuery(
     query,
     extras?.getString(MediaStore.EXTRA_MEDIA_TITLE) ?: extras?.getString(MediaStore.EXTRA_MEDIA_ALBUM),
     extras?.getString(MediaStore.EXTRA_MEDIA_ARTIST)
   )
 
-  /** Best downloaded match for a voice query, or null */
-  fun findBestMatch(query: String?, extras: Bundle?): Target? =
-    MediaSearchMatcher.bestMatch(buildCandidates(), parse(query, extras))
+  /** Downloaded items matching a parsed voice query, best first, with scores */
+  fun rank(parsed: MediaSearchMatcher.ParsedQuery): List<MediaSearchMatcher.Match<Target>> =
+    MediaSearchMatcher.rank(buildCandidates(), parsed)
+
+  /** The downloaded copy of a server library item, if any */
+  fun targetForServerItem(libraryItemId: String): Target? =
+    DeviceManager.dbManager.getLocalLibraryItemByLId(libraryItemId)?.takeIf { isPlayable(it) }?.let { Target(it, null) }
 
   /** Downloaded items matching a typed search, best first */
   fun search(query: String?, limit: Int = 20): List<Target> =

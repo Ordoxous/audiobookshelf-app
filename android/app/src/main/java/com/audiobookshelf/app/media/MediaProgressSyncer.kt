@@ -223,6 +223,16 @@ class MediaProgressSyncer(
     }
   }
 
+  private var lastBackgroundSyncScheduledAt = 0L
+
+  /** The session is saved locally but not on the server yet: send it once a network is available */
+  private fun scheduleBackgroundSync(session: PlaybackSession) {
+    if (session.libraryItemId.isNullOrEmpty() || session.serverConnectionConfigId == null) return
+    if (System.currentTimeMillis() - lastBackgroundSyncScheduledAt < 60_000L) return
+    lastBackgroundSyncScheduledAt = System.currentTimeMillis()
+    LocalProgressSync.schedule(playerNotificationService)
+  }
+
   fun sync(shouldSyncServer: Boolean, currentTime: Double, cb: (SyncResult?) -> Unit) {
     if (lastSyncTime <= 0) {
       Log.e(tag, "Last sync time is not set $lastSyncTime")
@@ -286,12 +296,14 @@ class MediaProgressSyncer(
                 failedSyncs = 0
               }
               AbsLogger.error("MediaProgressSyncer", "sync: Local progress sync failed (count: $failedSyncs) (title: \"$currentDisplayTitle\") (currentTime: $currentTime) (session id: ${it.id}) (${DeviceManager.serverConnectionConfigName})")
+              scheduleBackgroundSync(it)
             }
 
             cb(SyncResult(true, syncSuccess, errorMsg))
           }
         } else {
           AbsLogger.info("MediaProgressSyncer", "sync: Not sending local progress to server (title: \"$currentDisplayTitle\") (currentTime: $currentTime) (session id: ${it.id}) (hasNetworkConnection: $hasNetworkConnection) (isConnectedToSameServer: $isConnectedToSameServer)")
+          scheduleBackgroundSync(it)
           cb(SyncResult(false, null, null))
         }
       }

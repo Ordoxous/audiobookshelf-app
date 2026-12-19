@@ -20,6 +20,29 @@ class MediaSearchMatcherTest {
 
   private fun best(query: String) = MediaSearchMatcher.bestMatch(library, MediaSearchMatcher.parseQuery(query))
 
+  private val dresden = listOf(
+    Candidate("df1", "Storm Front", "Jim Butcher", "The Dresden Files", sequence = "1"),
+    Candidate("df2", "Fool Moon", "Jim Butcher", "The Dresden Files", sequence = "2"),
+    Candidate("dcc6", "The Eye of the Bedlam Bride: Dungeon Crawler Carl, Book 6", "Matt Dinniman")
+  )
+
+  @Test fun bookNumberIsSplitOff() {
+    assertEquals(Pair("dresden files", "2"), MediaSearchMatcher.splitSequence("dresden files book 2"))
+    assertEquals(Pair("mistborn", "1"), MediaSearchMatcher.splitSequence("mistborn book one"))
+    assertEquals(Pair("the jungle book", null), MediaSearchMatcher.splitSequence("the jungle book"))
+  }
+
+  @Test fun bookNumberPicksThatBookInTheSeries() {
+    assertEquals("df2", MediaSearchMatcher.bestMatch(dresden, MediaSearchMatcher.parseQuery("play dresden files book 2")))
+    assertEquals("df1", MediaSearchMatcher.bestMatch(dresden, MediaSearchMatcher.parseQuery("the dresden files book one")))
+  }
+
+  @Test fun bookNumberMissingFromDownloadsDoesNotMatchAnotherNumber() =
+    assertNull(MediaSearchMatcher.bestMatch(dresden.take(1), MediaSearchMatcher.parseQuery("dresden files book 2")))
+
+  @Test fun bookNumberReadFromTitleWhenNoSeriesData() =
+    assertEquals("dcc6", MediaSearchMatcher.bestMatch(dresden, MediaSearchMatcher.parseQuery("dungeon crawler carl book 6")))
+
   @Test fun exactTitle() = assertEquals("hobbit", best("The Hobbit"))
 
   @Test fun partialTitle() = assertEquals("hobbit", best("hobbit"))

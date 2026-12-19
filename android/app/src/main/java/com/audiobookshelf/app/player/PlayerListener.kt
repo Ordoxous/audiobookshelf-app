@@ -93,6 +93,7 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
     } else {
       Log.d(tag, "SeekBackTime: Player not playing set last pause time | playbackState=${player.playbackState}")
       lastPauseTime = System.currentTimeMillis()
+      playerNotificationService.rememberPause(lastPauseTime)
     }
 
     // Start/stop progress sync interval

@@ -149,13 +149,13 @@ class LocalLibraryItem(
       if (Build.VERSION.SDK_INT < 28) {
         @Suppress("DEPRECATION")
         val full = MediaStore.Images.Media.getBitmap(ctx.contentResolver, coverUri) ?: return null
-        val scale = BROWSE_COVER_MAX_PX.toFloat() / maxOf(full.width, full.height)
+        val scale = browseCoverMaxPx.toFloat() / maxOf(full.width, full.height)
         if (scale >= 1f) full
         else Bitmap.createScaledBitmap(full, (full.width * scale).toInt().coerceAtLeast(1), (full.height * scale).toInt().coerceAtLeast(1), true)
       } else {
         val source: ImageDecoder.Source = ImageDecoder.createSource(ctx.contentResolver, coverUri)
         ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-          val scale = BROWSE_COVER_MAX_PX.toFloat() / maxOf(info.size.width, info.size.height)
+          val scale = browseCoverMaxPx.toFloat() / maxOf(info.size.width, info.size.height)
           if (scale < 1f) {
             decoder.setTargetSize((info.size.width * scale).toInt().coerceAtLeast(1), (info.size.height * scale).toInt().coerceAtLeast(1))
           }
@@ -226,6 +226,7 @@ class LocalLibraryItem(
   }
 
   companion object {
-    private const val BROWSE_COVER_MAX_PX = 320
+    // Size browse covers are decoded at; set from the head unit's media art size hint
+    @Volatile var browseCoverMaxPx = 320
   }
 }
