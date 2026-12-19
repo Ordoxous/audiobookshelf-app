@@ -1244,14 +1244,20 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     }
 
     Log.w(tag, "playFromSearch: No match for \"$query\"")
-    // Only surface the error when nothing is loaded: an error state would replace the controls of
-    // whatever is currently playing
-    if (currentPlaybackSession != null) return
+    mainHandler.removeCallbacks(clearSearchErrorRunnable)
     mediaSessionConnector.setCustomErrorMessage(
             getString(R.string.auto_search_no_match, query ?: ""),
             PlaybackStateCompat.ERROR_CODE_UNKNOWN_ERROR
     )
+    // The error state replaces the playback controls, so when something is already loaded only
+    // show it briefly; the player keeps playing underneath
+    if (currentPlaybackSession != null) {
+      mainHandler.postDelayed(clearSearchErrorRunnable, SEARCH_ERROR_DISPLAY_MS)
+    }
   }
+
+  private val clearSearchErrorRunnable = Runnable { mediaSessionConnector.setCustomErrorMessage(null) }
+  private val SEARCH_ERROR_DISPLAY_MS = 4000L
 
   fun jumpForward() {
     seekForward(deviceSettings.jumpForwardTimeMs)
@@ -1449,6 +1455,18 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       }
 
       isAndroidAuto = true
+
+      // Android Auto only enables the media card's play button once the session has something
+      // loaded, and it doesn't call onPrepare by itself. Load the last book paused so that
+      // play on the card or steering wheel resumes it.
+      if (clientPackageName == ANDROID_AUTO_PKG_NAME && currentPlaybackSession == null) {
+        mainHandler.post {
+          if (currentPlaybackSession == null) {
+            AbsLogger.info(tag, "onGetRoot: Android Auto connected, preparing last session")
+            prepareLastSession(false)
+          }
+        }
+      }
 
       val extras = Bundle()
       extras.putBoolean(MediaConstants.BROWSER_SERVICE_EXTRAS_KEY_SEARCH_SUPPORTED, true)

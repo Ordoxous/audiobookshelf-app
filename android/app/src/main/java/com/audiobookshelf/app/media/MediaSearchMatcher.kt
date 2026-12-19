@@ -30,8 +30,9 @@ object MediaSearchMatcher {
 
   // Filler that voice assistants sometimes leave in the query
   private val LEADING_FILLER = listOf("play ", "listen to ", "resume ", "continue ")
-  private val TRAILING_FILLER =
-    listOf(" on audiobookshelf", " from audiobookshelf", " in audiobookshelf", " audiobook", " audio book")
+  private val TRAILING_FILLER = listOf(" audiobook", " audio book")
+  // The app name, when the assistant leaves it in ("... on audio book shelf debug")
+  private val APP_NAME_SUFFIX = " (on|from|in|using|with) audio ?book ?shelf( debug)?$".toRegex()
 
   fun normalize(input: String?): String {
     if (input.isNullOrBlank()) return ""
@@ -51,7 +52,7 @@ object MediaSearchMatcher {
    * and take precedence when present.
    */
   fun parseQuery(query: String?, titleHint: String? = null, authorHint: String? = null): ParsedQuery {
-    var q = normalize(query)
+    var q = normalize(query).replace(APP_NAME_SUFFIX, "").trim()
     var changed = true
     while (changed) {
       changed = false

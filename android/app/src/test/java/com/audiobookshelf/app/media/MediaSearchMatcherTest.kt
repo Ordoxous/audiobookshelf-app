@@ -33,6 +33,10 @@ class MediaSearchMatcherTest {
   @Test fun subtitleColon() = assertEquals("mistborn", best("mistborn the final empire"))
 
   @Test fun fillerWordsAreStripped() = assertEquals("leviathan", best("play leviathan wakes audiobook on audiobookshelf"))
+  @Test fun spokenAppNameIsStripped() {
+    assertEquals("storm front", MediaSearchMatcher.parseQuery("Storm Front on audiobook shelf Debug").title)
+    assertEquals("storm front", MediaSearchMatcher.parseQuery("Storm Front on Audiobookshelf").title)
+  }
 
   @Test fun bookInTitleIsKept() = assertEquals("jungle", best("the jungle book"))
 
