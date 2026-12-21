@@ -59,6 +59,9 @@ class MediaSearchMatcherTest {
   @Test fun spokenAppNameIsStripped() {
     assertEquals("storm front", MediaSearchMatcher.parseQuery("Storm Front on audiobook shelf Debug").title)
     assertEquals("storm front", MediaSearchMatcher.parseQuery("Storm Front on Audiobookshelf").title)
+    assertEquals("storm front", MediaSearchMatcher.parseQuery("Storm Front on ABS").title)
+    assertEquals("storm front", MediaSearchMatcher.parseQuery("Storm Front on A-B-S Debug").title)
+    assertEquals("storm front", MediaSearchMatcher.parseQuery("storm front on a b s").title)
   }
 
   @Test fun bookInTitleIsKept() = assertEquals("jungle", best("the jungle book"))

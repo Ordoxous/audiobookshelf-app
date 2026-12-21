@@ -175,8 +175,27 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     fun getService(): PlayerNotificationService = this@PlayerNotificationService
   }
 
+  // onStartCommand has run. When only bound (Android Auto starts us by binding), Android destroys
+  // the service as soon as the car disconnects and unbinds, taking the paused book with it.
+  internal var receivedStartCommand = false
+
+  /**
+   * Called once the service is in the foreground, where starting it is allowed even from the
+   * background, so it outlives the clients bound to it.
+   */
+  fun ensureStarted() {
+    if (receivedStartCommand) return
+    try {
+      startService(Intent(this, PlayerNotificationService::class.java))
+      receivedStartCommand = true
+    } catch (e: Exception) {
+      AbsLogger.error(tag, "ensureStarted: Could not start service ($e)")
+    }
+  }
+
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     isStarted = true
+    receivedStartCommand = true
     Log.d(tag, "onStartCommand $startId")
 
     // A null intent means the system restarted this sticky service after killing it (low memory,
@@ -253,6 +272,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     super.onTaskRemoved(rootIntent)
     Log.d(tag, "onTaskRemoved")
 
+    receivedStartCommand = false
     stopSelf()
   }
 
@@ -1547,6 +1567,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     isClosed = true
     DeviceManager.widgetUpdater?.onPlayerClosed()
     stopForeground(Service.STOP_FOREGROUND_REMOVE)
+    receivedStartCommand = false
     stopSelf()
   }
 

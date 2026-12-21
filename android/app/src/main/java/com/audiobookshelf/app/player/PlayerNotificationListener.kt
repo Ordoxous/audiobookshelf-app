@@ -32,6 +32,11 @@ class PlayerNotificationListener(var playerNotificationService:PlayerNotificatio
     } else {
       Log.d(tag, "Notification posted $notificationId, not starting foreground - onGoing=$onGoing | isForegroundService=$isForegroundService")
     }
+
+    if (isForegroundService) {
+      // Keep the service alive after Android Auto unbinds (car disconnect)
+      playerNotificationService.ensureStarted()
+    }
   }
 
   override fun onNotificationCancelled(
@@ -40,6 +45,7 @@ class PlayerNotificationListener(var playerNotificationService:PlayerNotificatio
   ) {
     if (dismissedByUser) {
       Log.d(tag, "onNotificationCancelled dismissed by user")
+      playerNotificationService.receivedStartCommand = false
       playerNotificationService.stopSelf()
     } else {
       Log.d(tag, "onNotificationCancelled not dismissed by user")
